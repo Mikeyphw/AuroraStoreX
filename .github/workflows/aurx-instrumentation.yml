@@ -1,0 +1,207 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: AuroraStoreX Instrumentation
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      prospective:
+        type: string
+        default: ''
+      full:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHONPATH: tools
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.route.outputs.matrix }}
+      needed: ${{ steps.route.outputs.needs_android }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify checked out catalog
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Plan exact profile matrix
+        id: route
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+          PROSPECTIVE: ${{ inputs.prospective || '' }}
+          FULL: ${{ inputs.full || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
+        run: |
+          set -euo pipefail
+          args=()
+          [[ -z "$BASE" ]] || args+=(--base "$BASE")
+          [[ -z "$PROSPECTIVE" ]] || args+=(--prospective "$PROSPECTIVE")
+          [[ "$FULL" != true ]] || args+=(--force)
+          python3 -B -m aurorastorex.ci --catalog "$GITHUB_SHA" plan "${args[@]}" --instrumentation --github-output "$GITHUB_OUTPUT" | tee "$RUNNER_TEMP/plan.json"
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+        with:
+          name: aurx-instrumentation-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/plan.json
+          if-no-files-found: error
+  instrumentation:
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify checked out catalog
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Generate exact standalone source
+        id: source
+        env:
+          SELECTION: ${{ matrix.selection }}
+          PROSPECTIVE: ${{ inputs.prospective || '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/evidence"
+          args=()
+          [[ -z "$PROSPECTIVE" ]] || args+=(--prospective "$PROSPECTIVE")
+          python3 -B -m aurorastorex.ci --catalog "$GITHUB_SHA" prepare --selection "$SELECTION" --destination "$RUNNER_TEMP/source" "${args[@]}" > "$RUNNER_TEMP/evidence/source.json"
+          python3 - "$RUNNER_TEMP/evidence/source.json" "$GITHUB_OUTPUT" <<'PYCODE'
+          import json,sys
+          p=json.load(open(sys.argv[1]))['policy']
+          with open(sys.argv[2],'a') as f:
+              for key in ('java','platform','build_tools','emulator'):
+                  f.write(f'{key}={p[key]}\n')
+          PYCODE
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: ${{ steps.source.outputs.java }}
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
+      - name: Install exact SDK packages
+        env:
+          PLATFORM: ${{ steps.source.outputs.platform }}
+          BUILD_TOOLS: ${{ steps.source.outputs.build_tools }}
+        run: |
+          set -euo pipefail
+          sdkmanager --install "platforms;$PLATFORM" "build-tools;$BUILD_TOOLS"
+          test -f "$ANDROID_SDK_ROOT/platforms/$PLATFORM/android.jar"
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          cache-disabled: true
+      - name: Install and boot hosted emulator
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          test -e /dev/kvm
+          sudo chmod 666 /dev/kvm
+          sdkmanager --install emulator platform-tools "$IMAGE"
+          echo no | avdmanager create avd --name aurx_ci --package "$IMAGE" --force
+          "$ANDROID_SDK_ROOT/emulator/emulator" -avd aurx_ci -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -accel on > "$RUNNER_TEMP/evidence/emulator.log" 2>&1 &
+          timeout 180 adb wait-for-device
+          timeout 300 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 3; done'
+          mapfile -t devices < <(adb devices | awk 'NR>1 && NF {print $1 ":" $2}')
+          test "${#devices[@]}" = 1
+          [[ "${devices[0]}" =~ ^emulator-[0-9]+:device$ ]]
+          serial="${devices[0]%:device}"
+          export ANDROID_SERIAL="$serial"
+          echo "ANDROID_SERIAL=$serial" >> "$GITHUB_ENV"
+          adb shell input keyevent 82
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          adb devices -l > "$RUNNER_TEMP/evidence/devices.txt"
+          adb shell getprop ro.build.version.sdk > "$RUNNER_TEMP/evidence/api.txt"
+          expected="$(cut -d';' -f2 <<< "$IMAGE" | cut -d'-' -f2)"
+          test "$(tr -d '\r\n' < "$RUNNER_TEMP/evidence/api.txt")" = "$expected"
+          python3 - "$RUNNER_TEMP/evidence/device.json" "$serial" <<'PYCODE'
+          import json,subprocess,sys
+          def prop(key):
+              return subprocess.check_output(['adb','-s',sys.argv[2],'shell','getprop',key],text=True).strip()
+          result=dict(serial=sys.argv[2],api=int(prop('ro.build.version.sdk')),abi=prop('ro.product.cpu.abi'),qemu=prop('ro.kernel.qemu'))
+          assert result['abi']=='x86_64' and result['qemu']=='1'
+          with open(sys.argv[1],'w') as f: json.dump(result,f)
+          PYCODE
+      - name: Run real connected instrumentation
+        working-directory: ${{ runner.temp }}/source
+        env:
+          TEST_CLASS: ${{ matrix.test_class }}
+        run: |
+          set -euo pipefail
+          args=()
+          [[ -z "$TEST_CLASS" ]] || args+=("-Pandroid.testInstrumentationRunnerArguments.class=$TEST_CLASS")
+          ./gradlew --no-daemon --max-workers=2 :app:connectedVanillaDebugAndroidTest "${args[@]}"
+      - name: Verify nonempty executed device results
+        env:
+          SELECTION: ${{ matrix.selection }}
+          PROSPECTIVE: ${{ inputs.prospective || '' }}
+          BUILD_TOOLS: ${{ steps.source.outputs.build_tools }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/source"
+          app="$src/app/build/outputs/apk/vanilla/debug/app-vanilla-debug.apk"
+          testapk="$src/app/build/outputs/apk/androidTest/vanilla/debug/app-vanilla-debug-androidTest.apk"
+          signer="$ANDROID_SDK_ROOT/build-tools/$BUILD_TOOLS/apksigner"
+          "$signer" verify --print-certs "$app" > "$RUNNER_TEMP/evidence/app-signature.txt"
+          "$signer" verify --print-certs "$testapk" > "$RUNNER_TEMP/evidence/test-signature.txt"
+          test "$(adb get-state)" = device
+          mapfile -d '' results < <(find "$src/app/build/outputs/androidTest-results/connected" -type f -name 'TEST-*.xml' -print0)
+          args=()
+          for r in "${results[@]}"; do args+=(--report "$r"); done
+          python3 -B -m aurorastorex.ci --catalog "$GITHUB_SHA" seal --checkout "$src" --source "$RUNNER_TEMP/evidence/source.json" --lane instrumentation --signature "$RUNNER_TEMP/evidence/app-signature.txt" --signature "$RUNNER_TEMP/evidence/test-signature.txt" --expected-selection "$SELECTION" --expected-prospective "$PROSPECTIVE" --expected-emulator "$IMAGE" --device "$RUNNER_TEMP/evidence/device.json" --artifact "$app" --artifact "$testapk" --output "$RUNNER_TEMP/evidence/result.json" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" "${args[@]}"
+      - name: Preserve emulator results and stop device
+        if: ${{ always() }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/evidence"
+          src="$RUNNER_TEMP/source/app/build/outputs/androidTest-results/connected"
+          if [[ -d "$src" ]]; then cp -R "$src" "$RUNNER_TEMP/evidence/device-results"; fi
+          if command -v adb >/dev/null; then
+            timeout 15 adb logcat -d > "$RUNNER_TEMP/evidence/logcat.txt" 2>&1 || true
+            timeout 15 adb emu kill || true
+          fi
+      - name: Retain source-bound evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+        with:
+          name: aurx-instrumentation-${{ matrix.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence/
+          if-no-files-found: error
+          retention-days: 14
+  gate:
+    name: AuroraStoreX instrumentation gate
+    if: ${{ always() }}
+    needs: [plan, instrumentation]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PLANNED: ${{ needs.plan.result }}
+      NEEDED: ${{ needs.plan.outputs.needed }}
+      EXECUTED: ${{ needs.instrumentation.result }}
+    steps:
+      - run: |
+          set -euo pipefail
+          test "$PLANNED" = success
+          case "$NEEDED:$EXECUTED" in
+            true:success|false:skipped) ;;
+            *) exit 1 ;;
+          esac

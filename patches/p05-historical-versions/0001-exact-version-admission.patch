@@ -1,0 +1,686 @@
+diff --git a/app/src/main/java/com/aurora/store/aurx/installation/ManagedExternalInstaller.kt b/app/src/main/java/com/aurora/store/aurx/installation/ManagedExternalInstaller.kt
+index 44dcf15dd20debca1396ad6d56bd6e7d12a8f7ad..653284691b91a41082d00eb8985ec9e9499a4510 100644
+--- a/app/src/main/java/com/aurora/store/aurx/installation/ManagedExternalInstaller.kt
++++ b/app/src/main/java/com/aurora/store/aurx/installation/ManagedExternalInstaller.kt
+@@ -19,6 +19,10 @@ import com.aurora.store.aurx.download.DownloadCachePolicy
+ import com.aurora.store.aurx.download.DownloadLease
+ import com.aurora.store.aurx.installation.ExternalInstallPolicy.Backend
+ import com.aurora.store.aurx.installation.ExternalInstallPolicy.Phase
++import com.aurora.store.aurx.history.InstalledVersionGuard
++import com.aurora.store.aurx.history.DowngradeAuthorizationPolicy
++import com.aurora.store.aurx.history.DowngradeAuthorizationStore
++import com.aurora.store.aurx.history.DowngradeCapability
+ import com.aurora.store.aurx.verification.VerifiedApkSet
+ import com.aurora.store.data.installer.AMInstaller
+ import com.aurora.store.data.installer.AppInstaller
+@@ -45,7 +49,8 @@ import kotlinx.coroutines.withContext
+ class ManagedExternalInstaller @Inject constructor(
+     @ApplicationContext private val context: Context,
+     private val ledger: InstallLedger,
+-    private val proofs: ManagedSessionInstaller
++    private val proofs: ManagedSessionInstaller,
++    private val consent: DowngradeAuthorizationStore
+ ) {
+     internal fun backend(installer: IInstaller): Backend? = when (installer) {
+         is NativeInstaller -> Backend.NATIVE
+@@ -132,6 +137,71 @@ class ManagedExternalInstaller @Inject constructor(
+         ledger.external(download.packageName)?.let { it.nonce == initial.nonce && (it.phase.active || it.phase == Phase.RECONCILED) } == true
+     }
+ 
++    /** Explicit foreground approval only. Caller owns the download lease. No recovery path invokes this. */
++    internal suspend fun installDowngrade(download: Download, target: DowngradeAuthorizationPolicy.Target): Boolean = withContext(Dispatchers.IO) {
++        require(download.packageName == target.packageName && download.versionCode == target.version &&
++            download.downloadedAt == target.generation && download.sharedLibs.isEmpty() && download.fileList.all {
++                it.type == com.aurora.gplayapi.model.AppFile.Type.BASE || it.type == com.aurora.gplayapi.model.AppFile.Type.SPLIT
++            })
++        val backend = DowngradeCapability.backend(target.backend)
++        val previous = ledger.external(download.packageName)
++        if (previous != null && (previous.phase.active || !cleanup(previous))) return@withContext false
++        proofs.verifiedProof(download, download.packageName, download.versionCode, download.fileList).use { proof ->
++            var expectedUid: Int? = null
++            fun recheck() {
++                require(proof.identity == target.identity && target.chainIdentity == proof.identity)
++                require(InstalledVersionGuard.downgradeBaseline(context, proof, target.baseline) == target.baseline)
++                val uid = DowngradeCapability.requireAvailable(context, target)
++                require(expectedUid == null || expectedUid == uid)
++                expectedUid = uid
++            }
++            recheck()
++            val fingerprint = DowngradeAuthorizationPolicy.fingerprint(target)
++            if (!DowngradeAuthorizationPolicy.matches(consent.read(target.packageName), target, System.currentTimeMillis())) return@withContext false
++            recheck()
++            // A downgrade owner deliberately uses the consent fingerprint, not the ordinary chain
++            // identity. PREPARING recovery cannot reinterpret it as a normal install even if PM changes.
++            val initial = ledger.beginExternal(download, backend, fingerprint, digests(proof), previous) ?: return@withContext false
++            try {
++                val submitted = ledger.advanceExternal(initial, Phase.SUBMITTED) ?: return@withContext false
++                PrivilegedInstallPolicy.install(target.baseline.user,
++                    proof.artifacts.map { PrivilegedInstallPolicy.Artifact(it.split, it.bytes) },
++                    { step, session ->
++                        if (step == PrivilegedInstallPolicy.Step.CREATING) {
++                            recheck()
++                            // Consume before persisting the dispatch marker. If either write is interrupted,
++                            // no command is sent, and recovery never grants a second dispatch.
++                            check(consent.consume(target, submitted.nonce, System.currentTimeMillis()))
++                        }
++                        ledger.recordOperation(submitted, step, session)
++                    },
++                    { argv, writer -> ManagedPrivilegedCommands.execute(backend, argv, writer).also {
++                        check(it.stderr.isBlank()) { "Ambiguous privileged response" }
++                    } },
++                    proof::writeVerified,
++                    PrivilegedInstallPolicy.RecoveryTag(submitted.packageName, submitted.nonce),
++                    downgrade = true,
++                    beforeCommit = {
++                        recheck()
++                        val receipt = consent.read(target.packageName)
++                        check(receipt?.state == DowngradeAuthorizationPolicy.State.CONSUMED &&
++                            receipt.operationNonce == submitted.nonce && receipt.fingerprint == fingerprint)
++                    })
++                finishIfKnown(submitted, download)
++            } catch (failure: Exception) {
++                withContext(NonCancellable) {
++                    val actual = ledger.external(download.packageName)
++                    if (actual?.nonce == initial.nonce) {
++                        if (actual.phase == Phase.PREPARING) ledger.advanceExternal(actual, Phase.FAILED)?.let { cleanup(it) }
++                        else if (actual.phase == Phase.SUBMITTED) finishIfKnown(actual, download)
++                    }
++                }
++                if (failure is CancellationException) throw failure
++            }
++            ledger.external(download.packageName)?.let { it.nonce == initial.nonce && (it.phase.active || it.phase == Phase.RECONCILED) } == true
++        }
++    }
++
+     private suspend fun submit(record: InstallLedger.External, proof: VerifiedApkSet, files: List<File>, intent: Intent?,
+         persist: suspend (PrivilegedInstallPolicy.Step, Int?, Int?) -> Boolean) {
+         when {
+@@ -189,6 +259,7 @@ class ManagedExternalInstaller @Inject constructor(
+                     return
+                 }
+                 val (files, intent) = prepare(initial.copy(identity = proof.identity), proof)
++                InstalledVersionGuard.requireAllowed(context, proof)
+                 val submitted = ledger.advanceExternal(initial, Phase.SUBMITTED) ?: return
+                 submit(submitted, proof, files, intent) { step, session, status -> ledger.recordOperation(submitted, step, session, status) }
+                 finishIfKnown(submitted, download)
+diff --git a/app/src/main/java/com/aurora/store/aurx/installation/ManagedPrivilegedCommands.kt b/app/src/main/java/com/aurora/store/aurx/installation/ManagedPrivilegedCommands.kt
+index e2653320aaaaa6a41f795a64df584fa52c0eb6b1..47900e0ff9b66951fad25c86d204b14567df115a 100644
+--- a/app/src/main/java/com/aurora/store/aurx/installation/ManagedPrivilegedCommands.kt
++++ b/app/src/main/java/com/aurora/store/aurx/installation/ManagedPrivilegedCommands.kt
+@@ -12,7 +12,8 @@ import rikka.shizuku.Shizuku
+ internal object ManagedPrivilegedCommands {
+     fun execute(backend: ExternalInstallPolicy.Backend, argv: List<String>, writer: ((OutputStream) -> Unit)?): PrivilegedInstallPolicy.Reply {
+         // All tokens are generated by PrivilegedInstallPolicy, never supplied by a user or APK name.
+-        val diagnostic = argv == listOf("dumpsys", "package", "installs") || argv == listOf("id", "-u")
++        val diagnostic = argv == listOf("dumpsys", "package", "installs") || argv == listOf("id", "-u") ||
++            argv == listOf("pm", "help") || argv == listOf("pm", "list", "users")
+         require(diagnostic && writer == null || argv.firstOrNull() == "pm" && argv.all {
+             it.matches(Regex("[A-Za-z0-9_.-]+")) || it.matches(Regex("aurx-install:[0-9a-f]{32}"))
+         })
+diff --git a/app/src/main/java/com/aurora/store/aurx/installation/ManagedSessionInstaller.kt b/app/src/main/java/com/aurora/store/aurx/installation/ManagedSessionInstaller.kt
+index 3c9bdaf928a7fe2eda372235e434dc0d0919029f..fdf0cf3519e43b67c60bb897be837626eaf339c3 100644
+--- a/app/src/main/java/com/aurora/store/aurx/installation/ManagedSessionInstaller.kt
++++ b/app/src/main/java/com/aurora/store/aurx/installation/ManagedSessionInstaller.kt
+@@ -23,6 +23,7 @@ import com.aurora.store.R
+ import com.aurora.store.data.activity.InstallActivity
+ import com.aurora.store.aurx.download.DownloadLease
+ import com.aurora.store.aurx.download.DownloadVerification
++import com.aurora.store.aurx.history.InstalledVersionGuard
+ import com.aurora.store.aurx.installation.InstallAttemptPolicy.Phase
+ import com.aurora.store.aurx.verification.ApkSetVerifier
+ import com.aurora.store.aurx.verification.VerifiedApkSet
+@@ -58,6 +59,18 @@ class ManagedSessionInstaller @Inject constructor(
+     private val installer get() = context.packageManager.packageInstaller
+ 
+     internal suspend fun proofFor(download: Download, target: String, version: Long, files: List<AppFile>): VerifiedApkSet {
++        val proof = verifiedProof(download, target, version, files)
++        try {
++            if (target == download.packageName) InstalledVersionGuard.requireAllowed(context, proof)
++            return proof
++        } catch (failure: Throwable) {
++            proof.close()
++            throw failure
++        }
++    }
++
++    // Used solely for presenting an authorization challenge; never submits an installation.
++    internal suspend fun verifiedProof(download: Download, target: String, version: Long, files: List<AppFile>): VerifiedApkSet {
+         val apks = files.filter { it.type == AppFile.Type.BASE || it.type == AppFile.Type.SPLIT }
+         require(apks.count { it.type == AppFile.Type.BASE } == 1)
+         val inputs = apks.map { file ->
+@@ -150,6 +163,7 @@ class ManagedSessionInstaller @Inject constructor(
+                     }
+                 }
+                 currentCoroutineContext().ensureActive()
++                InstalledVersionGuard.requireAllowed(context, proof)
+                 val callback = callback(download, record)
+                 // Once persisted, commit may have reached the OS even if the process dies or
+                 // the binder throws. Never abandon or submit it twice on this uncertain path.
+diff --git a/app/src/main/java/com/aurora/store/aurx/installation/PrivilegedInstallPolicy.kt b/app/src/main/java/com/aurora/store/aurx/installation/PrivilegedInstallPolicy.kt
+index a93c586a5729cd9d70369b821a54eb75b3d2045c..3ac72d0b743ad5329c5724e09f70a6ad1f4bc9c6 100644
+--- a/app/src/main/java/com/aurora/store/aurx/installation/PrivilegedInstallPolicy.kt
++++ b/app/src/main/java/com/aurora/store/aurx/installation/PrivilegedInstallPolicy.kt
+@@ -76,16 +76,20 @@ internal object PrivilegedInstallPolicy {
+         persist: suspend (Step, Int?) -> Boolean,
+         command: (List<String>, ((OutputStream) -> Unit)?) -> Reply,
+         writeVerified: (String?, OutputStream) -> Unit,
+-        recoveryTag: RecoveryTag? = null
++        recoveryTag: RecoveryTag? = null,
++        downgrade: Boolean = false,
++        beforeCommit: suspend () -> Unit = {}
+     ): Boolean {
+         require(user >= 0 && artifacts.size in 1..256 && artifacts.count { it.split == null } == 1)
+         require(artifacts.map { it.split }.distinct().size == artifacts.size)
+         require(artifacts.all { it.bytes in 1..8L * 1024 * 1024 * 1024 })
++        require(!downgrade || (user == 0 && recoveryTag != null))
+         val size = artifacts.sumOf { it.bytes }
+         require(size <= 16L * 1024 * 1024 * 1024)
+         if (!persist(Step.CREATING, null)) return false
+         val create = listOf("pm", "install-create", "-i", "com.android.vending", "--user",
+-            user.toString(), "-r", "-S", size.toString()) + (recoveryTag?.arguments() ?: emptyList())
++            user.toString(), "-r", "-S", size.toString()) + (if (downgrade) listOf("-d") else emptyList()) +
++            (recoveryTag?.arguments() ?: emptyList())
+         val session = session(command(create, null)) ?: return false
+         // If ID binding itself is uncertain, leave the creation claim for inspection.
+         if (!persist(Step.WRITING, session)) return false
+@@ -97,6 +101,7 @@ internal object PrivilegedInstallPolicy {
+                 }
+                 check(written(reply, artifact.bytes)) { "APK write not acknowledged" }
+             }
++            beforeCommit()
+             // A suspended persistence call may commit and then throw. Do not abandon in that case.
+             commitStarted = true
+             if (!persist(Step.COMMITTING, session)) return false
+diff --git a/app/src/main/java/com/aurora/store/aurx/verification/ApkSetVerifier.kt b/app/src/main/java/com/aurora/store/aurx/verification/ApkSetVerifier.kt
+index 7b79cd45b8af641e72b2692f5b5bdc6ce464bcdf..c637357c2ef3ddfdeca07145cb16f5b0c6d04e57 100644
+--- a/app/src/main/java/com/aurora/store/aurx/verification/ApkSetVerifier.kt
++++ b/app/src/main/java/com/aurora/store/aurx/verification/ApkSetVerifier.kt
+@@ -92,9 +92,12 @@ class ApkSetVerifier @Inject constructor(@ApplicationContext private val context
+             val targetSdk = base.second.targetSdk ?: base.second.minSdk ?: 1
+             // Evaluate the actual runtime API, including v1 on Marshmallow. On API 36+
+             // independently verify the same staged APK with the native verifier as well.
++            val evidence = mutableListOf<SigningLineagePolicy.Evidence>()
+             val members = staged.mapIndexed { index, (file, manifest, hash) ->
+                 val signers = try {
+-                    val portable = ApkSignatureBackend.verify(file, api, targetSdk)
++                    val signing = ApkSignatureBackend.evidence(file, api, targetSdk)
++                    evidence += signing
++                    val portable = signing.active
+                     if (Build.VERSION.SDK_INT >= 36) {
+                         require(portable == nativeSigners(file, targetSdk))
+                     }
+@@ -129,8 +132,10 @@ class ApkSetVerifier @Inject constructor(@ApplicationContext private val context
+             val paths = members.zip(staged).associate { (member, item) ->
+                 (member.manifest.split ?: "") to item.first
+             }
++            // A rotated split set must have one consistent cryptographically verified lineage.
++            if (evidence.distinct().size != 1) reject(Failure.INCONSISTENT_SET)
+             val result = VerifiedApkSet(lease, ordered, paths, Build.VERSION.SDK_INT,
+-                expectedSplits != null, expectedSigners != null)
++                expectedSplits != null, expectedSigners != null, evidence.first())
+             success = true
+             return result
+         } catch (failure: Rejected) {
+@@ -224,7 +229,8 @@ class VerifiedApkSet internal constructor(
+     private val paths: Map<String, File>,
+     val verifiedApi: Int,
+     val expectedInventoryMatched: Boolean,
+-    val expectedSignerMatched: Boolean
++    val expectedSignerMatched: Boolean,
++    internal val signingEvidence: SigningLineagePolicy.Evidence
+ ) : Closeable {
+     data class Artifact(val split: String?, val bytes: Long, val sha256: String)
+ 
+diff --git a/app/src/main/java/com/aurora/store/aurx/verification/ApkSignatureBackend.kt b/app/src/main/java/com/aurora/store/aurx/verification/ApkSignatureBackend.kt
+index 2ac9f42b6babfeee72c28cb41974c4b2de706a2f..034570403e3f7c5ee00141c0027d7819c5abd49e 100644
+--- a/app/src/main/java/com/aurora/store/aurx/verification/ApkSignatureBackend.kt
++++ b/app/src/main/java/com/aurora/store/aurx/verification/ApkSignatureBackend.kt
+@@ -12,7 +12,9 @@ internal object ApkSignatureBackend {
+ 
+     fun requiresSigningBlock(api: Int, targetSdk: Int): Boolean = api >= 30 && targetSdk >= 30
+ 
+-    fun verify(file: File, api: Int, targetSdk: Int): Set<String> {
++    fun verify(file: File, api: Int, targetSdk: Int): Set<String> = evidence(file, api, targetSdk).active
++
++    fun evidence(file: File, api: Int, targetSdk: Int): SigningLineagePolicy.Evidence {
+         require(api >= MIN_API && targetSdk > 0)
+         val result = ApkVerifier.Builder(file)
+             .setMinCheckedPlatformVersion(api)
+@@ -25,8 +27,18 @@ internal object ApkSignatureBackend {
+         require(modern || (result.isVerifiedUsingV1Scheme && !requiresSigningBlock(api, targetSdk)))
+         val certificates = result.signerCertificates
+         require(certificates.isNotEmpty())
+-        return certificates.map { ApkSetPolicy.sha256(it.encoded) }.toSet().also {
+-            require(it.size == certificates.size)
+-        }
++        val active = certificates.map { ApkSetPolicy.sha256(it.encoded) }.toSet()
++        require(active.size == certificates.size)
++        val lineage = if (api >= 28 && active.size == 1 &&
++            (result.isVerifiedUsingV3Scheme || result.isVerifiedUsingV31Scheme)) {
++            result.signingCertificateLineage?.let { verified ->
++                val prefix = verified.getSubLineage(certificates.single())
++                prefix.certificatesInLineage.map { cert ->
++                    val capabilities = prefix.getSignerCapabilities(cert)
++                    SigningLineagePolicy.Node(ApkSetPolicy.sha256(cert.encoded), capabilities.hasInstalledData(), capabilities.hasRollback())
++                }
++            }.orEmpty()
++        } else emptyList()
++        return SigningLineagePolicy.Evidence(active, lineage)
+     }
+ }
+diff --git a/app/src/main/java/com/aurora/store/compose/ui/details/ManualDownloadScreen.kt b/app/src/main/java/com/aurora/store/compose/ui/details/ManualDownloadScreen.kt
+index 18f27bfce8dd198189698c0743e54338c04d6066..e0aa5aaca1f92a3902436c089f00085e6fe948bb 100644
+--- a/app/src/main/java/com/aurora/store/compose/ui/details/ManualDownloadScreen.kt
++++ b/app/src/main/java/com/aurora/store/compose/ui/details/ManualDownloadScreen.kt
+@@ -51,13 +51,15 @@ import androidx.compose.ui.tooling.preview.Preview
+ import androidx.compose.ui.tooling.preview.PreviewParameter
+ import androidx.compose.ui.tooling.preview.PreviewWrapper
+ import androidx.compose.ui.unit.dp
+-import androidx.core.text.isDigitsOnly
+ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+ import androidx.lifecycle.compose.collectAsStateWithLifecycle
+ import com.aurora.extensions.adaptiveNavigationIcon
+ import com.aurora.extensions.isWindowCompact
+ import com.aurora.gplayapi.model.App
+ import com.aurora.store.R
++import com.aurora.store.aurx.history.HistoricalVersionPolicy
++import com.aurora.store.aurx.history.HistoricalMetadataPolicy
++import com.aurora.gplayapi.model.AppDependencies
+ import com.aurora.store.compose.composable.Info
+ import com.aurora.store.compose.composable.TopAppBar
+ import com.aurora.store.compose.preview.AppPreviewProvider
+@@ -79,28 +81,30 @@ fun ManualDownloadScreen(
+     val state by viewModel.state.collectAsStateWithLifecycle()
+     val versions by viewModel.exodusVersions.collectAsStateWithLifecycle()
+     val lookupInProgress by viewModel.versionLookupInProgress.collectAsStateWithLifecycle()
++    val selectedApp = app ?: return
+     val topAppBarTitle = when {
+-        windowAdaptiveInfo.isWindowCompact -> app!!.displayName
++        windowAdaptiveInfo.isWindowCompact -> selectedApp.displayName
+         else -> stringResource(R.string.title_manual_download)
+     }
+ 
+     ScreenContent(
+         state = state,
+         topAppBarTitle = topAppBarTitle,
+-        currentVersionCode = app!!.versionCode,
++        currentVersionCode = selectedApp.versionCode,
+         versions = versions,
+         lookupInProgress = lookupInProgress,
+         onLookup = viewModel::lookupVersions,
+         onRequestInstall = { versionCode ->
+-            val requestedApp = app!!.copy(
+-                versionCode = versionCode,
+-                dependencies = app!!.dependencies.copy(
+-                    dependentLibraries = app!!.dependencies.dependentLibraries.map { lib ->
+-                        lib.copy(versionCode = versionCode)
+-                    }
++            when (HistoricalVersionPolicy.request(
++                selectedApp.versionCode, versionCode
++            )) {
++                HistoricalVersionPolicy.Request.CURRENT -> onRequestInstall(selectedApp)
++                HistoricalVersionPolicy.Request.RESOLVE_EXACT -> onRequestInstall(
++                    selectedApp.copy(versionCode = versionCode, fileList = emptyList(),
++                        dependencies = AppDependencies(), size = 0L, offerType = HistoricalMetadataPolicy.REQUEST_OFFER)
+                 )
+-            )
+-            onRequestInstall(requestedApp)
++                else -> Unit
++            }
+         }
+     )
+ }
+@@ -122,7 +126,7 @@ private fun ScreenContent(
+     val errorMessage = stringResource(R.string.manual_download_version_error)
+ 
+     val focusManager = LocalFocusManager.current
+-    var versionCode by remember {
++    var versionCode by remember(currentVersionCode) {
+         val initText = currentVersionCode.toString()
+         mutableStateOf(TextFieldValue(text = initText, selection = TextRange(initText.length)))
+     }
+@@ -174,8 +178,8 @@ private fun ScreenContent(
+                     enabled = !state.inProgress(),
+                     value = versionCode,
+                     onValueChange = {
+-                        val code = it.text.filterNot(Char::isWhitespace)
+-                        if (code.isDigitsOnly()) {
++                        val code = it.text
++                        if (code.length <= 19 && code.all { it in '0'..'9' }) {
+                             versionCode = if (code == it.text) {
+                                 it
+                             } else {
+@@ -241,9 +245,17 @@ private fun ScreenContent(
+ 
+                 Button(
+                     modifier = Modifier.weight(1F),
+-                    enabled = !state.inProgress() && versionCode.text.isNotBlank(),
++                    enabled = !state.inProgress() && HistoricalVersionPolicy.parse(versionCode.text) != null,
+                     onClick = {
+-                        onRequestInstall(versionCode.text.toLong())
++                        val requested = HistoricalVersionPolicy.parse(versionCode.text)
++                        if (requested != null) {
++                            when (HistoricalVersionPolicy.request(currentVersionCode, requested)) {
++                                HistoricalVersionPolicy.Request.CURRENT,
++                                HistoricalVersionPolicy.Request.RESOLVE_EXACT -> onRequestInstall(requested)
++                                HistoricalVersionPolicy.Request.INVALID ->
++                                    coroutineScope.launch { snackBarHostState.showSnackbar(errorMessage) }
++                            }
++                        }
+                         focusManager.clearFocus()
+                     }
+                 ) {
+diff --git a/app/src/main/java/com/aurora/store/data/activity/InstallActivity.kt b/app/src/main/java/com/aurora/store/data/activity/InstallActivity.kt
+index 0f0ac113227b157a2d9efe84396fed4b136f7efd..d497fab0985d29617e4a85837004788afb397968 100644
+--- a/app/src/main/java/com/aurora/store/data/activity/InstallActivity.kt
++++ b/app/src/main/java/com/aurora/store/data/activity/InstallActivity.kt
+@@ -7,6 +7,12 @@ package com.aurora.store.data.activity
+ 
+ import android.content.pm.PackageInstaller.SessionCallback
+ import android.os.Bundle
++import android.content.Intent
++import android.content.Context
++import android.widget.Toast
++import androidx.appcompat.app.AlertDialog
++import com.aurora.store.R
++import com.aurora.store.aurx.history.InstalledVersionGuard
+ import android.util.Log
+ import androidx.activity.enableEdgeToEdge
+ import androidx.appcompat.app.AppCompatActivity
+@@ -58,6 +64,19 @@ class InstallActivity : AppCompatActivity() {
+         val expected = android.net.Uri.Builder().scheme("aurx-download").authority("install")
+             .appendPath(targetPackage.orEmpty()).appendPath(version.toString()).appendPath(generation.toString()).build()
+         if (targetPackage != null && version > 0L && generation > 0L && intent.data == expected) {
++            // An explicit review intent or an install notification may lead to this dialog;
++            // neither is consent by itself. All writes occur only on a positive user action.
++            val review = try {
++                intent.action == REVIEW_DOWNGRADE || InstalledVersionGuard.isDowngradeCandidate(this, targetPackage, version)
++            } catch (_: Exception) {
++                Toast.makeText(this, R.string.aurx_downgrade_unavailable, Toast.LENGTH_LONG).show()
++                finish()
++                return
++            }
++            if (review) {
++                reviewDowngrade(targetPackage, version, generation)
++                return
++            }
+             sessionCallback = object : SessionCallback() {
+                 override fun onCreated(sessionId: Int) {}
+ 
+@@ -90,6 +109,58 @@ class InstallActivity : AppCompatActivity() {
+         }
+     }
+ 
++    private fun reviewDowngrade(packageName: String, version: Long, generation: Long) {
++        lifecycleScope.launch {
++            val challenge = try {
++                downloadHelper.prepareDowngrade(packageName, version, generation)
++            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
++            catch (_: Exception) { null }
++            if (challenge == null) {
++                Toast.makeText(this@InstallActivity, R.string.aurx_downgrade_unavailable, Toast.LENGTH_LONG).show()
++                finish()
++                return@launch
++            }
++            val target = challenge.target
++             AlertDialog.Builder(this@InstallActivity)
++                .setTitle(R.string.aurx_downgrade_title)
++                .setMessage(getString(R.string.aurx_downgrade_message, target.packageName, target.baseline.version,
++                    target.version, target.backend.name))
++                .setPositiveButton(R.string.aurx_downgrade_approve) { _, _ ->
++                    lifecycleScope.launch {
++                        val saved = try { downloadHelper.confirmDowngrade(challenge) }
++                        catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
++                        catch (_: Exception) { false }
++                        Toast.makeText(this@InstallActivity, if (saved) R.string.aurx_downgrade_saved else R.string.aurx_downgrade_unavailable,
++                            Toast.LENGTH_LONG).show()
++                        finish()
++                    }
++                }
++                .setNeutralButton(R.string.aurx_downgrade_revoke) { _, _ ->
++                    lifecycleScope.launch {
++                        val removed = try { downloadHelper.revokeDowngrade(challenge) }
++                        catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
++                        catch (_: Exception) { false }
++                        Toast.makeText(this@InstallActivity, if (removed) R.string.aurx_downgrade_revoked else R.string.aurx_downgrade_unavailable,
++                            Toast.LENGTH_LONG).show()
++                        finish()
++                    }
++                }
++                .setNegativeButton(android.R.string.cancel) { _, _ -> finish() }
++                .setOnCancelListener { finish() }
++                .show()
++        }
++    }
++
++    companion object {
++        private const val REVIEW_DOWNGRADE = "com.aurora.store.aurx.REVIEW_DOWNGRADE"
++        internal fun reviewIntent(context: Context, packageName: String, version: Long, generation: Long): Intent =
++            Intent(context, InstallActivity::class.java).setAction(REVIEW_DOWNGRADE)
++                .setData(android.net.Uri.Builder().scheme("aurx-download").authority("install")
++                    .appendPath(packageName).appendPath(version.toString()).appendPath(generation.toString()).build())
++                .putExtra(DownloadHelper.PACKAGE_NAME, packageName).putExtra(DownloadHelper.VERSION_CODE, version)
++                .putExtra(DownloadHelper.ATTEMPT_GENERATION, generation).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++    }
++
+     override fun onDestroy() {
+         if (::sessionCallback.isInitialized) packageManager.packageInstaller.unregisterSessionCallback(sessionCallback)
+         super.onDestroy()
+diff --git a/app/src/main/java/com/aurora/store/data/helper/DownloadHelper.kt b/app/src/main/java/com/aurora/store/data/helper/DownloadHelper.kt
+index d85fd9fae61c4c4d8b1e77f1cb166575a97656e2..22f8c71ae9cf2c7fa2e8e2959dc9c0b21aa5df2d 100644
+--- a/app/src/main/java/com/aurora/store/data/helper/DownloadHelper.kt
++++ b/app/src/main/java/com/aurora/store/data/helper/DownloadHelper.kt
+@@ -28,6 +28,9 @@ import com.aurora.store.aurx.download.DownloadLease
+ import com.aurora.store.aurx.download.DownloadVerification
+ import com.aurora.store.aurx.download.TransferPolicy
+ import com.aurora.store.aurx.installation.InstallLedger
++import com.aurora.store.aurx.history.DowngradeAuthorizationPolicy
++import com.aurora.store.aurx.history.DowngradeAuthorizationStore
++import com.aurora.store.aurx.history.InstalledVersionGuard
+ import com.aurora.store.aurx.installation.ManagedExternalInstaller
+ import com.aurora.store.aurx.installation.ManagedSessionInstaller
+ import com.aurora.store.data.AccountRepository
+@@ -73,7 +76,8 @@ class DownloadHelper @Inject constructor(
+     private val installLedger: InstallLedger,
+     private val managedExternal: ManagedExternalInstaller,
+     private val managedSession: ManagedSessionInstaller,
+-    private val accountRepository: AccountRepository
++    private val accountRepository: AccountRepository,
++    private val downgradeConsent: DowngradeAuthorizationStore
+ ) {
+ 
+     companion object {
+@@ -438,6 +442,61 @@ class DownloadHelper @Inject constructor(
+         if (!coordinator.enqueue(download)) Log.i(TAG, "Download attempt already owned: ${download.packageName}")
+     }
+ 
++    /** Call only under the transfer lease; verify again both for display and on positive action. */
++    private suspend fun downgradeTarget(packageName: String, version: Long, generation: Long): DowngradeAuthorizationPolicy.Target? {
++        val current = getDownload(packageName) ?: return null
++        if (current.versionCode != version || current.downloadedAt != generation ||
++            current.status !in setOf(DownloadStatus.COMPLETED, DownloadStatus.AWAITING_INSTALL) || hasInstallerOwner(current)) return null
++        val backend = when (managedExternal.backend(appInstaller.getPreferredInstaller(notifyOnFallback = false))) {
++            com.aurora.store.aurx.installation.ExternalInstallPolicy.Backend.ROOT -> DowngradeAuthorizationPolicy.Backend.ROOT
++            com.aurora.store.aurx.installation.ExternalInstallPolicy.Backend.SHIZUKU -> DowngradeAuthorizationPolicy.Backend.SHIZUKU
++            else -> return null
++        }
++        // Data/OBB rollback and shared-library downgrade transactions are not yet qualified.
++        if (current.sharedLibs.isNotEmpty() || current.fileList.any {
++                it.type != com.aurora.gplayapi.model.AppFile.Type.BASE && it.type != com.aurora.gplayapi.model.AppFile.Type.SPLIT }) return null
++        if (!verification.hasCompleteFiles(context, current)) return null
++        verification.verify(context, current)
++        return managedSession.verifiedProof(current, packageName, version, current.fileList).use { proof ->
++            val baseline = InstalledVersionGuard.downgradeBaseline(context, proof)
++            DowngradeAuthorizationPolicy.Target(packageName, version, generation, proof.identity, proof.identity, backend, baseline)
++        }
++    }
++
++    internal suspend fun prepareDowngrade(packageName: String, version: Long, generation: Long): DowngradeAuthorizationPolicy.Challenge? = withContext(Dispatchers.IO) {
++        if (!TransferPolicy.validPackage(packageName) || version <= 0 || generation <= 0) return@withContext null
++        val lease = DownloadLease.acquire(context.noBackupFilesDir, packageName) ?: return@withContext null
++        lease.use {
++            val target = downgradeTarget(packageName, version, generation) ?: return@withContext null
++            com.aurora.store.aurx.history.DowngradeCapability.requireAvailable(context, target)
++            DowngradeAuthorizationPolicy.challenge(target, System.currentTimeMillis())
++        }
++    }
++
++    internal suspend fun confirmDowngrade(challenge: DowngradeAuthorizationPolicy.Challenge): Boolean = withContext(Dispatchers.IO) {
++        val target = challenge.target
++        if (!TransferPolicy.validPackage(target.packageName)) return@withContext false
++        val lease = DownloadLease.acquire(context.noBackupFilesDir, target.packageName) ?: return@withContext false
++        lease.use {
++            if (!com.aurora.store.AuroraApp.isForeground) return@withContext false
++            val actual = downgradeTarget(target.packageName, target.version, target.generation) ?: return@withContext false
++            com.aurora.store.aurx.history.DowngradeCapability.requireAvailable(context, actual)
++            if (!downgradeConsent.approve(challenge, actual, System.currentTimeMillis())) return@withContext false
++            val row = getDownload(target.packageName) ?: return@withContext false
++            if (row.versionCode != target.version || row.downloadedAt != target.generation) return@withContext false
++            val snapshot = verification.installSnapshot(context, row)
++            verification.verify(context, snapshot)
++            managedExternal.installDowngrade(snapshot, actual)
++        }
++    }
++
++    internal suspend fun revokeDowngrade(challenge: DowngradeAuthorizationPolicy.Challenge): Boolean = withContext(Dispatchers.IO) {
++        val target = challenge.target
++        if (!TransferPolicy.validPackage(target.packageName)) return@withContext false
++        val lease = DownloadLease.acquire(context.noBackupFilesDir, target.packageName) ?: return@withContext false
++        lease.use { downgradeConsent.revoke(target) }
++    }
++
+     suspend fun installPending(packageName: String): Boolean = installPendingExact(packageName, null, null, false)
+ 
+     suspend fun installPendingSession(packageName: String, versionCode: Long, generation: Long): Boolean =
+@@ -464,6 +523,8 @@ class DownloadHelper @Inject constructor(
+             }
+             if (existing.status !in setOf(DownloadStatus.COMPLETED, DownloadStatus.AWAITING_INSTALL) ||
+                 hasInstallerOwner(existing)) return@withContext false
++            // A background retry or direct install action cannot bypass explicit downgrade review.
++            if (InstalledVersionGuard.isDowngradeCandidate(context, packageName, existing.versionCode)) return@withContext false
+             if (!verification.hasCompleteFiles(context, existing)) {
+                 requeueMissing(existing)
+                 return@withContext false
+diff --git a/app/src/main/java/com/aurora/store/data/work/DownloadWorker.kt b/app/src/main/java/com/aurora/store/data/work/DownloadWorker.kt
+index 742f958e86dde6f2306f9624aeac1f8665440118..5601c2b996b1710b5ec1c404b91e87fe1327aca1 100644
+--- a/app/src/main/java/com/aurora/store/data/work/DownloadWorker.kt
++++ b/app/src/main/java/com/aurora/store/data/work/DownloadWorker.kt
+@@ -35,6 +35,9 @@ import com.aurora.gplayapi.net.HttpEngine
+ import com.aurora.gplayapi.session.PlaySessions
+ import com.aurora.store.AuroraApp
+ import com.aurora.store.R
++import com.aurora.store.aurx.history.HistoricalMetadataPolicy
++import com.aurora.store.aurx.history.HistoricalMetadataResolver
++import com.aurora.store.aurx.history.InstalledVersionGuard
+ import com.aurora.store.aurx.download.DownloadCoordinator
+ import com.aurora.store.aurx.download.DownloadInstallerOwnership
+ import com.aurora.store.aurx.download.DownloadLease
+@@ -108,6 +111,7 @@ class DownloadWorker @AssistedInject constructor(
+     private val httpEngine: HttpEngine,
+     private val playClient: PlayClient,
+     @NoAuth private val noAuthPlayClient: PlayClient,
++    @NoAuth private val noAuthPlaySessions: PlaySessions,
+     private val accountRepository: AccountRepository,
+     @Assisted private val context: Context,
+     @Assisted workerParams: WorkerParameters
+@@ -256,8 +260,15 @@ class DownloadWorker @AssistedInject constructor(
+         // the user sees the real reason instead of a generic "files not available".
+         notifyStatus(DownloadStatus.PURCHASING)
+         try {
+-            download.fileList = download.fileList.ifEmpty {
+-                resolveFiles(download.packageName, download.versionCode, download.offerType)
++            if (download.offerType == HistoricalMetadataPolicy.REQUEST_OFFER) {
++                // Re-resolve even after a retry. Do not reuse another account/variant's URL or
++                // trust the dependency roster from the currently advertised version.
++                val resolved = HistoricalMetadataResolver.resolve(deliveryClient, download.packageName, download.versionCode)
++                download = download.copy(fileList = resolved.files, sharedLibs = resolved.libraries)
++            } else {
++                download.fileList = download.fileList.ifEmpty {
++                    resolveFiles(download.packageName, download.versionCode, download.offerType)
++                }
+             }
+         } catch (exception: CancellationException) {
+             throw exception
+@@ -277,7 +288,7 @@ class DownloadWorker @AssistedInject constructor(
+         // A static shared library resolves by exact version and is never updated in place, so one
+         // already installed at the required version is neither fetched nor handed to the
+         // installer. Below API 26 the installed set cannot be read and every library is fetched.
+-        download = download.copy(
++        if (download.offerType != HistoricalMetadataPolicy.REQUEST_OFFER) download = download.copy(
+             sharedLibs = download.sharedLibs.filterNot {
+                 PackageUtil.isSharedLibraryInstalled(context, it.packageName, it.versionCode)
+             }
+@@ -443,6 +454,11 @@ class DownloadWorker @AssistedInject constructor(
+                 // so the user sees a clean "Downloading -> Installing" progression instead of
+                 // a stale download bar lingering at 100%.
+                 if (isStopped || ownership.owns(download.packageName, download)) return@withContext Result.success()
++                // Download completion is not downgrade consent. Park verified bytes for an explicit review.
++                if (InstalledVersionGuard.isDowngradeCandidate(context, download.packageName, download.versionCode)) {
++                    notifyStatus(DownloadStatus.AWAITING_INSTALL)
++                    return@withContext Result.success()
++                }
+                 val installer = appInstaller.getPreferredInstaller(notifyOnFallback = true)
+                 val backend = managedExternal.backend(installer)
+                 if (installer is SessionInstaller) {
+@@ -595,7 +611,13 @@ class DownloadWorker @AssistedInject constructor(
+      */
+     private suspend fun playClientFor(packageName: String): PlayClient {
+         val boundAccountId = accountRepository.boundAccountId(packageName)
+-            ?: return noAuthPlayClient
++        if (boundAccountId == null) {
++            // Historical metadata and every child delivery must use one device/locale/session.
++            // Ordinary downloads retain the upstream dynamic client and account fallback.
++            if (download.offerType != HistoricalMetadataPolicy.REQUEST_OFFER) return noAuthPlayClient
++            val session = noAuthPlaySessions.session()
++            return PlayClient(httpEngine, PlaySessions { session }, AndroidLogger)
++        }
+         val session = authProvider.sessionFor(boundAccountId)
+         return PlayClient(httpEngine, PlaySessions { session }, AndroidLogger)
+     }
+@@ -623,9 +645,9 @@ class DownloadWorker @AssistedInject constructor(
+         offerType: Int
+     ): List<AppFile> {
+         val updatingInstalled =
+-            isPAndAbove && PackageUtil.isInstalled(context, download.packageName)
++            packageName == download.packageName && isPAndAbove && PackageUtil.isInstalled(context, packageName)
+         val certificateHash = if (updatingInstalled) {
+-            CertUtil.getEncodedCertificateHashes(context, download.packageName).lastOrNull()
++            CertUtil.getEncodedCertificateHashes(context, packageName).lastOrNull()
+         } else {
+             null
+         }
+diff --git a/app/src/main/java/com/aurora/store/viewmodel/downloads/DownloadsViewModel.kt b/app/src/main/java/com/aurora/store/viewmodel/downloads/DownloadsViewModel.kt
+index cfabe060d5d444dc58da160ba904b511ed1da03b..e5987d5dc87bd4042919044e6c9b8d717bd62ff2 100644
+--- a/app/src/main/java/com/aurora/store/viewmodel/downloads/DownloadsViewModel.kt
++++ b/app/src/main/java/com/aurora/store/viewmodel/downloads/DownloadsViewModel.kt
+@@ -16,6 +16,10 @@ import com.aurora.store.compose.ui.downloads.DownloadSort
+ import com.aurora.store.compose.ui.downloads.loadDownloadSort
+ import com.aurora.store.compose.ui.downloads.save
+ import com.aurora.store.data.helper.DownloadHelper
++import com.aurora.store.data.activity.InstallActivity
++import com.aurora.store.aurx.history.InstalledVersionGuard
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
+ import com.aurora.store.data.paging.GenericPagingSource.Companion.pager
+ import com.aurora.store.data.room.download.Download
+ import com.aurora.store.data.work.ExportWorker
+@@ -85,7 +89,18 @@ class DownloadsViewModel @Inject constructor(
+ 
+     fun install(download: Download) {
+         viewModelScope.launch(NonCancellable) {
+-            downloadHelper.installPendingGeneration(download.packageName, download.versionCode, download.downloadedAt)
++            val downgrade = try {
++                withContext(Dispatchers.IO) {
++                    InstalledVersionGuard.isDowngradeCandidate(context, download.packageName, download.versionCode)
++                }
++            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
++            catch (_: Exception) {
++                android.widget.Toast.makeText(context, com.aurora.store.R.string.aurx_downgrade_unavailable, android.widget.Toast.LENGTH_LONG).show()
++                return@launch
++            }
++            if (downgrade) context.startActivity(InstallActivity.reviewIntent(context, download.packageName,
++                download.versionCode, download.downloadedAt))
++            else downloadHelper.installPendingGeneration(download.packageName, download.versionCode, download.downloadedAt)
+         }
+     }
+ 

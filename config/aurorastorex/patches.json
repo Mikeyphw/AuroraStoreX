@@ -1,0 +1,1173 @@
+{
+  "schema": "aurorastorex.patch-manifest.v1",
+  "groups": [
+    {
+      "id": "p00-identity-integration",
+      "title": "Fork identity and integration",
+      "state": "active",
+      "requires": [],
+      "patches": [],
+      "extensions": [
+        {
+          "file": "extensions/p00-identity-integration/ForkIdentity.kt",
+          "bytes": 249,
+          "sha256": "45fd882481fdcfef142120c40d6c448e60a06fd83536e72b86e22f11ef340f78",
+          "destination": "app/src/main/java/com/aurora/store/aurx/ForkIdentity.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "00aa8c6f4ba85f0136c5104377179d2c558ed3fd"
+          }
+        }
+      ]
+    },
+    {
+      "id": "p01-persistence",
+      "title": "Independent persistence",
+      "state": "active",
+      "requires": [
+        "p00-identity-integration"
+      ],
+      "patches": [
+        {
+          "file": "patches/p01-persistence/0001-room-integration.patch",
+          "bytes": 1231,
+          "sha256": "b86eebb5b0d320cd1d339a4dac57316bf996b3da545c9f601a46731dd737b467",
+          "changes": {
+            "app/src/main/java/com/aurora/store/data/room/RoomModule.kt": {
+              "before": {
+                "blob": "961782f7c093eb1052a6e9072c56a63c55ba2752",
+                "mode": "100644"
+              },
+              "after": {
+                "blob": "694d46426a53eee1389f20607080f5b818651a6e",
+                "mode": "100644"
+              }
+            }
+          }
+        }
+      ],
+      "extensions": [
+        {
+          "file": "extensions/p01-persistence/ForkAttemptPolicy.kt",
+          "destination": "app/src/main/java/com/aurora/store/aurx/persistence/ForkAttemptPolicy.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "cd990dded001d0b96461b18eb30ce2cbe53c575e"
+          },
+          "bytes": 1951,
+          "sha256": "d9e76655f51c4bb0575108f33e925a47728fb8891d4cb4c85d4edbaae7c78a2a"
+        },
+        {
+          "file": "extensions/p01-persistence/ForkAttemptPolicyTest.kt",
+          "destination": "app/src/test/java/com/aurora/store/aurx/persistence/ForkAttemptPolicyTest.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "2e0fbe6ba5dc1675694c55a3a5243db12e1d0a32"
+          },
+          "bytes": 2805,
+          "sha256": "3485265b0009fe2ef73662655992266c902c03bc672657a5c022cfbc47a0e1ad"
+        },
+        {
+          "file": "extensions/p01-persistence/ForkOpenHelperFactory.kt",
+          "bytes": 3650,
+          "sha256": "6ea8a3ce6d4ebb7b236d83a2047357ba1cee22bccb1b3de8387686689a5e2606",
+          "destination": "app/src/main/java/com/aurora/store/aurx/persistence/ForkOpenHelperFactory.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "ecd14aa0f04b00af1c34b82ee936f185639b360f"
+          }
+        },
+        {
+          "file": "extensions/p01-persistence/ForkPersistence.kt",
+          "bytes": 10157,
+          "sha256": "543710a2c3b005aaaafe2fd1a22bcd7f0219e9a98657bd988b217948cf3921d8",
+          "destination": "app/src/main/java/com/aurora/store/aurx/persistence/ForkPersistence.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "efd030195431d75bff580fa661889076afd03d8d"
+          }
+        },
+        {
+          "file": "extensions/p01-persistence/ForkPersistenceTest.kt",
+          "bytes": 15494,
+          "sha256": "7a6c12346de5a05b6a82048e2235160cb8aec19590e885994d44e03cd91248be",
+          "destination": "app/src/androidTest/java/com/aurora/store/aurx/persistence/ForkPersistenceTest.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "b81945bf1462f4a6b51ce27e046dcbff6d4bc879"
+          }
+        },
+        {
+          "file": "extensions/p01-persistence/ForkSchema.kt",
+          "bytes": 9345,
+          "sha256": "fa101b08290dd67177410a595f3b838559f4bb7467b9a2ed10949132ccce8316",
+          "destination": "app/src/main/java/com/aurora/store/aurx/persistence/ForkSchema.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "eeb465b1433ddb3f0427f331fd441de2b1fb5f7d"
+          }
+        }
+      ]
+    },
+    {
+      "id": "p02-apk-verification",
+      "title": "APK verification",
+      "state": "active",
+      "requires": [
+        "p00-identity-integration"
+      ],
+      "patches": [
+        {
+          "file": "patches/p02-apk-verification/0001-apksig-integration.patch",
+          "bytes": 1036,
+          "sha256": "d59d97c01efd766e8400d9967a442e2c7ce2453f6ca156d32d3396ef99c052f5",
+          "changes": {
+            "settings.gradle.kts": {
+              "before": {
+                "mode": "100644",
+                "blob": "9b265199cfd325874cc473a799cceabfe6a1d723"
+              },
+              "after": {
+                "mode": "100644",
+                "blob": "b9824587e1ab307762d7aea4584a651da20bb7a6"
+              }
+            },
+            "app/build.gradle.kts": {
+              "before": {
+                "mode": "100644",
+                "blob": "48e3ff0276b11b680b47e05d7360dc2dbc603046"
+              },
+              "after": {
+                "mode": "100644",
+                "blob": "eeb55d0ddad28fa6c1c9ed40f0539101a805169c"
+              }
+            }
+          }
+        }
+      ],
+      "extensions": [
+        {
+          "file": "extensions/p02-apk-verification/ApkSetPolicy.kt",
+          "destination": "app/src/main/java/com/aurora/store/aurx/verification/ApkSetPolicy.kt",
+          "bytes": 5012,
+          "sha256": "f6448dd084496e943197fafe887b8d2f7feeaec559984be03f514e1c03d8e8e2",
+          "after": {
+            "mode": "100644",
+            "blob": "a1d23c885af27b731e7811056ae182d2b0811a02"
+          }
+        },
+        {
+          "file": "extensions/p02-apk-verification/ApkSetPolicyTest.kt",
+          "destination": "app/src/test/java/com/aurora/store/aurx/verification/ApkSetPolicyTest.kt",
+          "bytes": 4945,
+          "sha256": "119bda39af037566e2fb133ba034ebd979ac5a66b1e5587f02c1856bd3a3e3f3",
+          "after": {
+            "mode": "100644",
+            "blob": "46e52f201f64d2e0c4124d60f71d8efeca2db12c"
+          }
+        },
+        {
+          "file": "extensions/p02-apk-verification/ApkSetVerifier.kt",
+          "destination": "app/src/main/java/com/aurora/store/aurx/verification/ApkSetVerifier.kt",
+          "bytes": 12212,
+          "sha256": "ee38b64d796b98615c4fc17cebc7aec634d154e4e77a6125df953632503b51c2",
+          "after": {
+            "mode": "100644",
+            "blob": "7b79cd45b8af641e72b2692f5b5bdc6ce464bcdf"
+          }
+        },
+        {
+          "file": "extensions/p02-apk-verification/ApkSetVerifierTest.kt",
+          "destination": "app/src/androidTest/java/com/aurora/store/aurx/verification/ApkSetVerifierTest.kt",
+          "bytes": 9476,
+          "sha256": "b15f4e88d74b47d1fc5ddf0a64b9ad511a0b1851a614f50731e2235a954f8d1e",
+          "after": {
+            "mode": "100644",
+            "blob": "d88e17a1610eb5e348928619cd2ad785e09a9e39"
+          }
+        },
+        {
+          "file": "extensions/p02-apk-verification/ApkSignatureBackend.kt",
+          "destination": "app/src/main/java/com/aurora/store/aurx/verification/ApkSignatureBackend.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "2ac9f42b6babfeee72c28cb41974c4b2de706a2f"
+          },
+          "bytes": 1229,
+          "sha256": "d1b708c521aee9f25a7a8397d3b4dc19390d2a4b2773da143d962dff42ccbb9c"
+        },
+        {
+          "file": "extensions/p02-apk-verification/ApkStaging.kt",
+          "destination": "app/src/main/java/com/aurora/store/aurx/verification/ApkStaging.kt",
+          "bytes": 4003,
+          "sha256": "5dd291367541d81911ad430692fcb0d4c5be6c426ecec9006e683ac49cc2e3b1",
+          "after": {
+            "mode": "100644",
+            "blob": "b3b0b65a1cc42b502b6c06f4fa31590e2cbd73d6"
+          }
+        },
+        {
+          "file": "extensions/p02-apk-verification/BinaryApkManifest.kt",
+          "destination": "app/src/main/java/com/aurora/store/aurx/verification/BinaryApkManifest.kt",
+          "bytes": 14520,
+          "sha256": "5abb264fc0acfc8fae22ebfd6552551181f6d5ced406337a848f15fecc96beb4",
+          "after": {
+            "mode": "100644",
+            "blob": "d1c1c5b9ad2cca36dbe7b89acbeb00116363fde7"
+          }
+        },
+        {
+          "file": "extensions/p02-apk-verification/fixture-base.apk",
+          "destination": "app/src/androidTest/assets/aurx-verification/fixture-base.apk",
+          "bytes": 2970,
+          "sha256": "be01c558a1bd743340406d9d2aa158775164bc219ef20bb88d87ba631949231e",
+          "after": {
+            "mode": "100644",
+            "blob": "558018b3a2b078422556414f7995295471f62425"
+          }
+        },
+        {
+          "file": "extensions/p02-apk-verification/fixture-config.apk",
+          "destination": "app/src/androidTest/assets/aurx-verification/fixture-config.apk",
+          "bytes": 3100,
+          "sha256": "636ba57b1837a3d6a0768492e0c66953c24b3692922a19dc89d33a3532cb54ea",
+          "after": {
+            "mode": "100644",
+            "blob": "77bd4657c796fa0842233e5baf5e5f48e573ce8d"
+          }
+        },
+        {
+          "file": "extensions/p02-apk-verification/fixture-foreign.apk",
+          "destination": "app/src/androidTest/assets/aurx-verification/fixture-foreign.apk",
+          "bytes": 2901,
+          "sha256": "22ece7563a4f50c9648b9e3900b6e0111cdea7d988367c755fb131ba6fb14744",
+          "after": {
+            "mode": "100644",
+            "blob": "a36350cc402d41018d337b4c6ea4632c395ea3f2"
+          }
+        },
+        {
+          "file": "extensions/p02-apk-verification/fixture-unsigned.apk",
+          "destination": "app/src/androidTest/assets/aurx-verification/fixture-unsigned.apk",
+          "bytes": 888,
+          "sha256": "d04bd2d1ab5da53e889788b6957fd2fbd1b29264afbf5e7b279a7f384c230355",
+          "after": {
+            "mode": "100644",
+            "blob": "70f1c04878626593173e572a9769cbc28fd5ef4b"
+          }
+        },
+        {
+          "file": "extensions/p02-apk-verification/fixture-wrong-version.apk",
+          "destination": "app/src/androidTest/assets/aurx-verification/fixture-wrong-version.apk",
+          "bytes": 2912,
+          "sha256": "596affc719c6d1f65132439d59e5935ae3f394030947844c262b755e819dff2d",
+          "after": {
+            "mode": "100644",
+            "blob": "b9682011572aaf30f2b91c768ce765dd46713969"
+          }
+        }
+      ]
+    },
+    {
+      "id": "p03-download-reliability",
+      "title": "Download reliability",
+      "state": "active",
+      "requires": [
+        "p01-persistence",
+        "p02-apk-verification"
+      ],
+      "patches": [
+        {
+          "file": "patches/p03-download-reliability/0001-download-lifecycle.patch",
+          "bytes": 101861,
+          "sha256": "59808bd644ef88e81bf36eea8e6fa616699a4179fa52601bc5b125794503237d",
+          "changes": {
+            "app/src/main/java/com/aurora/store/data/activity/InstallActivity.kt": {
+              "before": {
+                "mode": "100644",
+                "blob": "c5c43ba7eac62280c75a070b1d3918a99895565d"
+              },
+              "after": {
+                "mode": "100644",
+                "blob": "f6eb62018a7bcd5740cb306488c544b24b173365"
+              }
+            },
+            "app/src/main/java/com/aurora/store/data/helper/DownloadHelper.kt": {
+              "before": {
+                "mode": "100644",
+                "blob": "dad9024c4d9c3ef71f04dc21b868a1d57cc81c63"
+              },
+              "after": {
+                "mode": "100644",
+                "blob": "be2004b455b6315256a0e2dc8e3c2b1c650aacdd"
+              }
+            },
+            "app/src/main/java/com/aurora/store/data/installer/base/InstallerBase.kt": {
+              "before": {
+                "mode": "100644",
+                "blob": "e7f0f799f9b641ba8ecdf79c44777826ac6a9042"
+              },
+              "after": {
+                "mode": "100644",
+                "blob": "2a19fc9b0c505adfe0ea573163dadc171c9736aa"
+              }
+            },
+            "app/src/main/java/com/aurora/store/data/receiver/BaseInstallerStatusReceiver.kt": {
+              "before": {
+                "mode": "100644",
+                "blob": "5e99059d48e7889b9c076a22036646bf9f46c269"
+              },
+              "after": {
+                "mode": "100644",
+                "blob": "46130255dc99b4ac534e8385ad311c06fa321da2"
+              }
+            },
+            "app/src/main/java/com/aurora/store/data/receiver/DownloadCancelReceiver.kt": {
+              "before": {
+                "mode": "100644",
+                "blob": "8534f669edc3cd9ef8e7182d04a1981ac6ffbddc"
+              },
+              "after": {
+                "mode": "100644",
+                "blob": "0ab046cba0c639f9c04a4ef038dc13bfaed3d7fd"
+              }
+            },
+            "app/src/main/java/com/aurora/store/data/receiver/DownloadRetryReceiver.kt": {
+              "before": {
+                "mode": "100644",
+                "blob": "15a0759c44cd63fc1e569aab842210a91e7911ef"
+              },
+              "after": {
+                "mode": "100644",
+                "blob": "f41938a41c7634bc620cf79296347538a53f50fd"
+              }
+            },
+            "app/src/main/java/com/aurora/store/data/room/download/DownloadDao.kt": {
+              "before": {
+                "mode": "100644",
+                "blob": "477d77b68e3db7963549170d3eba90e1cd5dcb68"
+              },
+              "after": {
+                "mode": "100644",
+                "blob": "28579f4f0c3db13401e9bda29d3c67fd60281a95"
+              }
+            },
+            "app/src/main/java/com/aurora/store/data/work/CacheWorker.kt": {
+              "before": {
+                "mode": "100644",
+                "blob": "1129210180783b70a72da8b6dc2a61c720aa80bb"
+              },
+              "after": {
+                "mode": "100644",
+                "blob": "5c180d233dd1345831d0a5e5546919053dea6db0"
+              }
+            },
+            "app/src/main/java/com/aurora/store/data/work/DownloadWorker.kt": {
+              "before": {
+                "mode": "100644",
+                "blob": "6bbb80e90fedcd640fd8a579dce42d155746930b"
+              },
+              "after": {
+                "mode": "100644",
+                "blob": "6e411037fc620df42c4975b14a4d0418a5f92879"
+              }
+            },
+            "app/src/main/java/com/aurora/store/util/NotificationUtil.kt": {
+              "before": {
+                "mode": "100644",
+                "blob": "f149ed37b9b9fab3bd4b68bc1d195893cd5c2d0a"
+              },
+              "after": {
+                "mode": "100644",
+                "blob": "31dc223d2f8eca6155489ed5a6df121ccee8aa42"
+              }
+            }
+          }
+        }
+      ],
+      "extensions": [
+        {
+          "file": "extensions/p03-download-reliability/DownloadCacheCleanup.kt",
+          "bytes": 5525,
+          "sha256": "e69ddd1c3e89514d5658322e79d9ff27e3de1253395c7fdc23abe2ed9f69fa64",
+          "destination": "app/src/main/java/com/aurora/store/aurx/download/DownloadCacheCleanup.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "70e6dbe568d419f1bfeb6a24ac3b8ea6152bdfc4"
+          }
+        },
+        {
+          "file": "extensions/p03-download-reliability/DownloadCachePolicy.kt",
+          "bytes": 3050,
+          "sha256": "9c26ccf3566cbfa87b90eafaafad96a9c9864d59477a392870f05f30ab517544",
+          "destination": "app/src/main/java/com/aurora/store/aurx/download/DownloadCachePolicy.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "54b2952cebd3f2bec05b42b5767fba9743779b7a"
+          }
+        },
+        {
+          "file": "extensions/p03-download-reliability/DownloadCoordinator.kt",
+          "bytes": 5056,
+          "sha256": "b5bd63f4497cfff09f4c8823d633c97e6727bf80e0d4405d860554fa73d666e6",
+          "destination": "app/src/main/java/com/aurora/store/aurx/download/DownloadCoordinator.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "fea906840d3839dcdd19380e0a619e5cf7cca925"
+          }
+        },
+        {
+          "file": "extensions/p03-download-reliability/DownloadInstallerOwnership.kt",
+          "bytes": 1610,
+          "sha256": "975cdd382f18bebd506639e985f4bc7debb545b9411bb78a7765e2a807dab954",
+          "destination": "app/src/main/java/com/aurora/store/aurx/download/DownloadInstallerOwnership.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "c7c4e9d2b69e7912b0ba727ee4611f2adb388f9f"
+          }
+        },
+        {
+          "file": "extensions/p03-download-reliability/DownloadLease.kt",
+          "bytes": 2132,
+          "sha256": "3c3231896e1f4884790716139c1247b0c9efc1b6f254fa1bf7568c7bf0a19a64",
+          "destination": "app/src/main/java/com/aurora/store/aurx/download/DownloadLease.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "8adac54bb196c9dc4df54b32c34155c6099a530c"
+          }
+        },
+        {
+          "file": "extensions/p03-download-reliability/DownloadLifecycleTest.kt",
+          "bytes": 11010,
+          "sha256": "2ee4a498e10d22dc39b490ba6b712475c31528bbb2b2c8ba6197977eceae14b1",
+          "destination": "app/src/androidTest/java/com/aurora/store/aurx/download/DownloadLifecycleTest.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "69eefdc0ddf38007fd65aaa72ffe99dae815139a"
+          }
+        },
+        {
+          "file": "extensions/p03-download-reliability/DownloadTransport.kt",
+          "bytes": 3403,
+          "sha256": "6674fec143b06b6400b46b8cd1e1bf71c4db81b44787efbbc458c721dd76fef3",
+          "destination": "app/src/main/java/com/aurora/store/aurx/download/DownloadTransport.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "7bba111e305dab842881d776ceba7d367c958662"
+          }
+        },
+        {
+          "file": "extensions/p03-download-reliability/DownloadVerification.kt",
+          "bytes": 8484,
+          "sha256": "3e215f1d5830bb9ca25d3102bbb9c94c5261dfbc214835ec593c0956fc74f602",
+          "destination": "app/src/main/java/com/aurora/store/aurx/download/DownloadVerification.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "92ec6cd9946534054b1e397e21d70beb50281cdc"
+          }
+        },
+        {
+          "file": "extensions/p03-download-reliability/GenerationProbeWorker.kt",
+          "bytes": 493,
+          "sha256": "79cb1f070c4404176e2d27407bdb1025726ed6d91836d9b1d02c0dc4d12aefd5",
+          "destination": "app/src/debug/java/com/aurora/store/aurx/download/GenerationProbeWorker.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "b4b839a0fd542c5f6f6de73f48ad8d276d194525"
+          }
+        },
+        {
+          "file": "extensions/p03-download-reliability/SlowTransferWatchdog.kt",
+          "bytes": 1450,
+          "sha256": "527afc852dab56ca57542b0fda693247c92834a904f97e5c7575862f01047c7e",
+          "destination": "app/src/main/java/com/aurora/store/aurx/download/SlowTransferWatchdog.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "e9a172fbec1322873771e6f99228dd32312d421b"
+          }
+        },
+        {
+          "file": "extensions/p03-download-reliability/TransferPolicy.kt",
+          "bytes": 3750,
+          "sha256": "3515bf5b7a524802b2449bee908b42db5d291809b2b27f4b1f971f11255bd00a",
+          "destination": "app/src/main/java/com/aurora/store/aurx/download/TransferPolicy.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "6322784d812cf4b1d7db496316407d4e27d8c864"
+          }
+        },
+        {
+          "file": "extensions/p03-download-reliability/TransferPolicyTest.kt",
+          "bytes": 3669,
+          "sha256": "d893bf973764fac0861c4c123849424cbf026973a9b3e930eb64837acc6408e7",
+          "destination": "app/src/test/java/com/aurora/store/aurx/download/TransferPolicyTest.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "fc586fc272bf951da785ea1722d5a210d8303018"
+          }
+        },
+        {
+          "file": "extensions/p03-download-reliability/loopback-test.p12",
+          "bytes": 2604,
+          "sha256": "d2a51cbb6bbd7fb78a90b8f1ce127bb433a821468bbc322220cca2e479e011c7",
+          "destination": "app/src/androidTest/assets/aurx/loopback-test.p12",
+          "after": {
+            "mode": "100644",
+            "blob": "7d85a62a7c2fe251e0c5f04d03f419e51fbcb04e"
+          }
+        }
+      ]
+    },
+    {
+      "id": "p04-installation-lifecycle",
+      "title": "Installation lifecycle",
+      "state": "active",
+      "requires": [
+        "p01-persistence",
+        "p02-apk-verification",
+        "p03-download-reliability"
+      ],
+      "patches": [
+        {
+          "file": "patches/p04-installation-lifecycle/0001-managed-session-integration.patch",
+          "bytes": 31898,
+          "sha256": "c5a59c12d2f225d3019aeb77dc102a24a6cc27202639c470c0f5c562691ad51e",
+          "changes": {
+            "app/src/main/java/com/aurora/store/aurx/download/DownloadInstallerOwnership.kt": {
+              "before": {
+                "mode": "100644",
+                "blob": "c7c4e9d2b69e7912b0ba727ee4611f2adb388f9f"
+              },
+              "after": {
+                "mode": "100644",
+                "blob": "31e8afa86c8979d9e9150bbe2ec1f8af5e596d20"
+              }
+            },
+            "app/src/main/java/com/aurora/store/data/activity/InstallActivity.kt": {
+              "before": {
+                "mode": "100644",
+                "blob": "f6eb62018a7bcd5740cb306488c544b24b173365"
+              },
+              "after": {
+                "mode": "100644",
+                "blob": "0f0ac113227b157a2d9efe84396fed4b136f7efd"
+              }
+            },
+            "app/src/main/java/com/aurora/store/data/helper/DownloadHelper.kt": {
+              "before": {
+                "mode": "100644",
+                "blob": "be2004b455b6315256a0e2dc8e3c2b1c650aacdd"
+              },
+              "after": {
+                "mode": "100644",
+                "blob": "d85fd9fae61c4c4d8b1e77f1cb166575a97656e2"
+              }
+            },
+            "app/src/main/java/com/aurora/store/data/receiver/BaseInstallerStatusReceiver.kt": {
+              "before": {
+                "mode": "100644",
+                "blob": "46130255dc99b4ac534e8385ad311c06fa321da2"
+              },
+              "after": {
+                "mode": "100644",
+                "blob": "c6fa37f315d5f35e9aff66f660e0ca6067368143"
+              }
+            },
+            "app/src/main/java/com/aurora/store/data/work/DownloadWorker.kt": {
+              "before": {
+                "mode": "100644",
+                "blob": "6e411037fc620df42c4975b14a4d0418a5f92879"
+              },
+              "after": {
+                "mode": "100644",
+                "blob": "742f958e86dde6f2306f9624aeac1f8665440118"
+              }
+            },
+            "app/src/main/java/com/aurora/store/viewmodel/downloads/DownloadsViewModel.kt": {
+              "before": {
+                "mode": "100644",
+                "blob": "5805bcf000639b274206e2bd703221e392aab20e"
+              },
+              "after": {
+                "mode": "100644",
+                "blob": "cfabe060d5d444dc58da160ba904b511ed1da03b"
+              }
+            },
+            "app/src/main/java/com/aurora/store/viewmodel/notifications/NotificationsViewModel.kt": {
+              "before": {
+                "mode": "100644",
+                "blob": "9b5a0c2bfb655729f1745230c16114bf87441049"
+              },
+              "after": {
+                "mode": "100644",
+                "blob": "2632fdc6c7a7cca0dc733fa101ffcea2776bdb7a"
+              }
+            },
+            "app/src/main/res/xml/backup_rules.xml": {
+              "before": {
+                "mode": "100644",
+                "blob": "16927c515d08d0f3e1181e7a98fa0dd8bb8ea414"
+              },
+              "after": {
+                "mode": "100644",
+                "blob": "e19040b0fefc96c51a89a94220851fe40d86cdcc"
+              }
+            },
+            "app/src/main/res/xml/backup_rules_legacy.xml": {
+              "before": {
+                "mode": "100644",
+                "blob": "ac5762362ba5282a26ad83356c9cb92076d1b1a3"
+              },
+              "after": {
+                "mode": "100644",
+                "blob": "d26bfa9985e4f99ec7d41d67142d64cc446b2bb8"
+              }
+            }
+          }
+        }
+      ],
+      "extensions": [
+        {
+          "file": "extensions/p04-installation-lifecycle/BoundedInstallerCommand.kt",
+          "destination": "app/src/main/java/com/aurora/store/aurx/installation/BoundedInstallerCommand.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "b64dc46071de6d712b30cf068f749826e5035b3e"
+          },
+          "bytes": 3237,
+          "sha256": "d3a44eb8cc9bbee974f50755b4a9a13c249606142919e17a257b9eee9616c99f"
+        },
+        {
+          "file": "extensions/p04-installation-lifecycle/ExternalHandoffFiles.kt",
+          "destination": "app/src/main/java/com/aurora/store/aurx/installation/ExternalHandoffFiles.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "7edc3450d68c7234256bc54ca4ffc03f4e507df7"
+          },
+          "bytes": 3906,
+          "sha256": "83f02cf019d6c398537839693cb2c09cfdc665a9f0c3f6d3fdd1a12cb76337e5"
+        },
+        {
+          "file": "extensions/p04-installation-lifecycle/ExternalHandoffTest.kt",
+          "destination": "app/src/test/java/com/aurora/store/aurx/installation/ExternalHandoffTest.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "c3a9da3f0da4264b9d39f3d4d30752b0c491ad62"
+          },
+          "bytes": 3390,
+          "sha256": "0f98be9a8c25b0a58ae7f576f5567721ec968547cfe0ab167290af876397847f"
+        },
+        {
+          "file": "extensions/p04-installation-lifecycle/ExternalInstallPolicy.kt",
+          "destination": "app/src/main/java/com/aurora/store/aurx/installation/ExternalInstallPolicy.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "09f55879d6d140689bec0bb3f2126c0347acd2a1"
+          },
+          "bytes": 2290,
+          "sha256": "941444f2313910082bf1805a4c01e38a1b22f3b8eec742887bddde9445ab9d3b"
+        },
+        {
+          "file": "extensions/p04-installation-lifecycle/InstallAttemptPolicy.kt",
+          "bytes": 2014,
+          "sha256": "2ee17fb13da820ce1ee29a5e9a07ec56fd30183b3821f8c93062c54107f771d7",
+          "destination": "app/src/main/java/com/aurora/store/aurx/installation/InstallAttemptPolicy.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "15371207ad48abcb55f07c82f78eac3321e8d12a"
+          }
+        },
+        {
+          "file": "extensions/p04-installation-lifecycle/InstallAttemptPolicyTest.kt",
+          "bytes": 2775,
+          "sha256": "144ab4ee30a70be3616d74c470c4a167cd876617237faa67f5601fe2b7ab5915",
+          "destination": "app/src/test/java/com/aurora/store/aurx/installation/InstallAttemptPolicyTest.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "875e37031d1fd8668af66677249a722595a25857"
+          }
+        },
+        {
+          "file": "extensions/p04-installation-lifecycle/InstallLedger.kt",
+          "bytes": 47544,
+          "sha256": "acc840f2200c437ec5e5534bd869dfe7d99c18eb1971a61bbd2911a639d11368",
+          "destination": "app/src/main/java/com/aurora/store/aurx/installation/InstallLedger.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "3a850595a34bfb3e7e8f924e4f3d790d5cf9bc57"
+          }
+        },
+        {
+          "file": "extensions/p04-installation-lifecycle/InstallLedgerAndroidTest.kt",
+          "bytes": 19753,
+          "sha256": "5438de7ff3b476a44c9ed041f60a1a1da0cab33971274ead6c623aaeb6359c5a",
+          "destination": "app/src/androidTest/java/com/aurora/store/aurx/installation/InstallLedgerAndroidTest.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "5e3bc3028f1fba3c92000f60746880ba175dcf95"
+          }
+        },
+        {
+          "file": "extensions/p04-installation-lifecycle/ManagedExternalInstaller.kt",
+          "destination": "app/src/main/java/com/aurora/store/aurx/installation/ManagedExternalInstaller.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "44dcf15dd20debca1396ad6d56bd6e7d12a8f7ad"
+          },
+          "bytes": 27729,
+          "sha256": "ec04850c91fcaf5e833ad16471e4e8e9d49202e2a1616c173a229361f8a8719d"
+        },
+        {
+          "file": "extensions/p04-installation-lifecycle/ManagedPrivilegedCommands.kt",
+          "destination": "app/src/main/java/com/aurora/store/aurx/installation/ManagedPrivilegedCommands.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "e2653320aaaaa6a41f795a64df584fa52c0eb6b1"
+          },
+          "bytes": 2789,
+          "sha256": "0805f11c93a1b0e273ad3bce1f4ad2d83356c4fdd01248cc70d5ca482112ac1d"
+        },
+        {
+          "file": "extensions/p04-installation-lifecycle/ManagedServiceHandoff.kt",
+          "destination": "app/src/main/java/com/aurora/store/aurx/installation/ManagedServiceHandoff.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "f8b5240b3483ab4509bac3e131fac74762c3a5b2"
+          },
+          "bytes": 3791,
+          "sha256": "cf746e723e1fa4542b24372de4c4350b9232ddf1bae55bd0df9a0253d0b9443f"
+        },
+        {
+          "file": "extensions/p04-installation-lifecycle/ManagedSessionInstaller.kt",
+          "bytes": 38626,
+          "sha256": "6dde37c6e6ceebd1182bc051cf684b20222f8f81e50c7b0fa7e2884fd10b0f7b",
+          "destination": "app/src/main/java/com/aurora/store/aurx/installation/ManagedSessionInstaller.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "3c9bdaf928a7fe2eda372235e434dc0d0919029f"
+          }
+        },
+        {
+          "file": "extensions/p04-installation-lifecycle/PrivilegedInstallPolicy.kt",
+          "destination": "app/src/main/java/com/aurora/store/aurx/installation/PrivilegedInstallPolicy.kt",
+          "after": {
+            "mode": "100644",
+            "blob": "a93c586a5729cd9d70369b821a54eb75b3d2045c"
+          },
+          "bytes": 7050,
+          "sha256": "d9fc65bb05e24d996b12fa9dbc702878280493d63a16de5e1e7b3ff8dc227c50"
+        },
+        {
+          "file": "extensions/p04-installation-lifecycle/PrivilegedInstallTest.kt",
+          "destination": "app/src/test/java/com/aurora/store/aurx/installation/PrivilegedInstallTest.kt",
+          "bytes": 6907,
+          "sha256": "02bb486f3917678a4336c9b5cbb2861fcdc924d35a628dda03a8a205dab47a23",
+          "after": {
+            "mode": "100644",
+            "blob": "89a891a63f6584aa8d950eeb5d3880eae941a60e"
+          }
+        }
+      ]
+    },
+    {
+      "id": "p05-historical-versions",
+      "title": "Historical versions",
+      "state": "active",
+      "requires": [
+        "p02-apk-verification",
+        "p03-download-reliability",
+        "p04-installation-lifecycle"
+      ],
+      "patches": [
+        {
+          "file": "patches/p05-historical-versions/0001-exact-version-admission.patch",
+          "bytes": 43375,
+          "sha256": "7276c7b230a2cbfc84c72626db3bb78ca3ea12e09864ae4a422fc938612f523c",
+          "changes": {
+            "app/src/main/java/com/aurora/store/aurx/installation/ManagedExternalInstaller.kt": {
+              "before": {
+                "blob": "44dcf15dd20debca1396ad6d56bd6e7d12a8f7ad",
+                "mode": "100644"
+              },
+              "after": {
+                "blob": "653284691b91a41082d00eb8985ec9e9499a4510",
+                "mode": "100644"
+              }
+            },
+            "app/src/main/java/com/aurora/store/aurx/installation/ManagedPrivilegedCommands.kt": {
+              "before": {
+                "blob": "e2653320aaaaa6a41f795a64df584fa52c0eb6b1",
+                "mode": "100644"
+              },
+              "after": {
+                "blob": "47900e0ff9b66951fad25c86d204b14567df115a",
+                "mode": "100644"
+              }
+            },
+            "app/src/main/java/com/aurora/store/aurx/installation/ManagedSessionInstaller.kt": {
+              "before": {
+                "blob": "3c9bdaf928a7fe2eda372235e434dc0d0919029f",
+                "mode": "100644"
+              },
+              "after": {
+                "blob": "fdf0cf3519e43b67c60bb897be837626eaf339c3",
+                "mode": "100644"
+              }
+            },
+            "app/src/main/java/com/aurora/store/aurx/installation/PrivilegedInstallPolicy.kt": {
+              "before": {
+                "blob": "a93c586a5729cd9d70369b821a54eb75b3d2045c",
+                "mode": "100644"
+              },
+              "after": {
+                "blob": "3ac72d0b743ad5329c5724e09f70a6ad1f4bc9c6",
+                "mode": "100644"
+              }
+            },
+            "app/src/main/java/com/aurora/store/aurx/verification/ApkSetVerifier.kt": {
+              "before": {
+                "blob": "7b79cd45b8af641e72b2692f5b5bdc6ce464bcdf",
+                "mode": "100644"
+              },
+              "after": {
+                "blob": "c637357c2ef3ddfdeca07145cb16f5b0c6d04e57",
+                "mode": "100644"
+              }
+            },
+            "app/src/main/java/com/aurora/store/aurx/verification/ApkSignatureBackend.kt": {
+              "before": {
+                "blob": "2ac9f42b6babfeee72c28cb41974c4b2de706a2f",
+                "mode": "100644"
+              },
+              "after": {
+                "blob": "034570403e3f7c5ee00141c0027d7819c5abd49e",
+                "mode": "100644"
+              }
+            },
+            "app/src/main/java/com/aurora/store/compose/ui/details/ManualDownloadScreen.kt": {
+              "before": {
+                "blob": "18f27bfce8dd198189698c0743e54338c04d6066",
+                "mode": "100644"
+              },
+              "after": {
+                "blob": "e0aa5aaca1f92a3902436c089f00085e6fe948bb",
+                "mode": "100644"
+              }
+            },
+            "app/src/main/java/com/aurora/store/data/activity/InstallActivity.kt": {
+              "before": {
+                "blob": "0f0ac113227b157a2d9efe84396fed4b136f7efd",
+                "mode": "100644"
+              },
+              "after": {
+                "blob": "d497fab0985d29617e4a85837004788afb397968",
+                "mode": "100644"
+              }
+            },
+            "app/src/main/java/com/aurora/store/data/helper/DownloadHelper.kt": {
+              "before": {
+                "blob": "d85fd9fae61c4c4d8b1e77f1cb166575a97656e2",
+                "mode": "100644"
+              },
+              "after": {
+                "blob": "22f8c71ae9cf2c7fa2e8e2959dc9c0b21aa5df2d",
+                "mode": "100644"
+              }
+            },
+            "app/src/main/java/com/aurora/store/data/work/DownloadWorker.kt": {
+              "before": {
+                "blob": "742f958e86dde6f2306f9624aeac1f8665440118",
+                "mode": "100644"
+              },
+              "after": {
+                "blob": "5601c2b996b1710b5ec1c404b91e87fe1327aca1",
+                "mode": "100644"
+              }
+            },
+            "app/src/main/java/com/aurora/store/viewmodel/downloads/DownloadsViewModel.kt": {
+              "before": {
+                "blob": "cfabe060d5d444dc58da160ba904b511ed1da03b",
+                "mode": "100644"
+              },
+              "after": {
+                "blob": "e5987d5dc87bd4042919044e6c9b8d717bd62ff2",
+                "mode": "100644"
+              }
+            }
+          }
+        }
+      ],
+      "extensions": [
+        {
+          "file": "extensions/p05-historical-versions/HistoricalVersionPolicy.kt",
+          "bytes": 1870,
+          "sha256": "24d79ef5eb0d065ffe950bf827c3a619d29d3c39336234d57ac8944d106d391a",
+          "destination": "app/src/main/java/com/aurora/store/aurx/history/HistoricalVersionPolicy.kt",
+          "after": {
+            "blob": "cef9e0b714328fdc6cbcf395fbceaa64dbd4e523",
+            "mode": "100644"
+          }
+        },
+        {
+          "file": "extensions/p05-historical-versions/HistoricalVersionPolicyTest.kt",
+          "bytes": 1702,
+          "sha256": "e521d1ce4a3bbf8913695f610277b6b860c3cb87d6a198cb4046a1640bad04d7",
+          "destination": "app/src/test/java/com/aurora/store/aurx/history/HistoricalVersionPolicyTest.kt",
+          "after": {
+            "blob": "69b4f56d3b94acb1c534af93af356c8eb9157b21",
+            "mode": "100644"
+          }
+        },
+        {
+          "file": "extensions/p05-historical-versions/InstalledVersionGuard.kt",
+          "bytes": 6704,
+          "sha256": "f96c435a0912b55e5007ffa621d63a603f3444de0ee9ee1161744eb6a4565736",
+          "destination": "app/src/main/java/com/aurora/store/aurx/history/InstalledVersionGuard.kt",
+          "after": {
+            "blob": "0aab0d5d9453a1feb84b7d36adc2c158421e5278",
+            "mode": "100644"
+          }
+        },
+        {
+          "file": "extensions/p05-historical-versions/aurx_historical_strings.xml",
+          "bytes": 1316,
+          "sha256": "b0460bbe47626a6df50f173a634eb7800f18d8c56a34001d898968a6e9060a1a",
+          "destination": "app/src/main/res/values/aurx_historical_strings.xml",
+          "after": {
+            "blob": "420fd53f1ad1786ea8729a31c5ffd91f3f6b17a2",
+            "mode": "100644"
+          }
+        },
+        {
+          "file": "extensions/p05-historical-versions/HistoricalMetadataResolver.kt",
+          "destination": "app/src/main/java/com/aurora/store/aurx/history/HistoricalMetadataResolver.kt",
+          "bytes": 3620,
+          "sha256": "89ac08e44b86f10c576a9598b08d4da3f94a81d51d994b544a013ff91b0ea722",
+          "after": {
+            "blob": "208a46a84fc38ab710b3af5c1f816e28e3d76b6a",
+            "mode": "100644"
+          }
+        },
+        {
+          "file": "extensions/p05-historical-versions/DowngradeAuthorizationStore.kt",
+          "destination": "app/src/main/java/com/aurora/store/aurx/history/DowngradeAuthorizationStore.kt",
+          "bytes": 4338,
+          "sha256": "bcfa4833e30e2b926de00a7934f62417d04c1a3a99bd10ff921e5b7cb2747d88",
+          "after": {
+            "blob": "fa823b7981d728c42c45abc13c55758982790066",
+            "mode": "100644"
+          }
+        },
+        {
+          "file": "extensions/p05-historical-versions/DowngradeAuthorizationPolicy.kt",
+          "destination": "app/src/main/java/com/aurora/store/aurx/history/DowngradeAuthorizationPolicy.kt",
+          "bytes": 4788,
+          "sha256": "b487ec49b292a1bab880ecab1d52c5a87379a83c0bba4f1209dc350aba4df262",
+          "after": {
+            "blob": "afd706e64981814217b53c041e665009bd13c55c",
+            "mode": "100644"
+          }
+        },
+        {
+          "file": "extensions/p05-historical-versions/HistoricalMetadataPolicy.kt",
+          "destination": "app/src/main/java/com/aurora/store/aurx/history/HistoricalMetadataPolicy.kt",
+          "bytes": 2335,
+          "sha256": "964bda91a1ab1033a3cbafc63df938a6e0690440377f77923b9f94151388247e",
+          "after": {
+            "blob": "0af9a42abf012317372a1be53006607c5d2d7bf8",
+            "mode": "100644"
+          }
+        },
+        {
+          "file": "extensions/p05-historical-versions/DowngradeCapability.kt",
+          "destination": "app/src/main/java/com/aurora/store/aurx/history/DowngradeCapability.kt",
+          "bytes": 2169,
+          "sha256": "8014409b077ad1cc76a473ab0e1372d9067e2a524943531671a35790d94ac8ae",
+          "after": {
+            "blob": "c723472432975c2d90e9de7b923e640ecd589497",
+            "mode": "100644"
+          }
+        },
+        {
+          "file": "extensions/p05-historical-versions/DowngradeCapabilityPolicy.kt",
+          "destination": "app/src/main/java/com/aurora/store/aurx/history/DowngradeCapabilityPolicy.kt",
+          "bytes": 1452,
+          "sha256": "da8ad2d8c6fe7a287f62257baf1ac4f0e883d10ecc488944aa68b925bece5df4",
+          "after": {
+            "blob": "a988de88163a4650a56e2d43c0098e2b811f7def",
+            "mode": "100644"
+          }
+        },
+        {
+          "file": "extensions/p05-historical-versions/DowngradeAuthorizationAndroidTest.kt",
+          "destination": "app/src/androidTest/java/com/aurora/store/aurx/history/DowngradeAuthorizationAndroidTest.kt",
+          "bytes": 2050,
+          "sha256": "7fc1187655b8a956416a44d30ffbf18f8c32e12f38fedb367c236c1435f5676b",
+          "after": {
+            "blob": "a5cf712ed7c070ae8e2272893542005742675c5b",
+            "mode": "100644"
+          }
+        },
+        {
+          "file": "extensions/p05-historical-versions/SigningLineagePolicy.kt",
+          "destination": "app/src/main/java/com/aurora/store/aurx/verification/SigningLineagePolicy.kt",
+          "bytes": 2480,
+          "sha256": "ab3e5da304aee0d88a39a18e7c05af657f5a9da234f65be21f3bd5aa099f7b51",
+          "after": {
+            "blob": "194b6c3e9bd0dcbc33f2579060d143dd959a5b39",
+            "mode": "100644"
+          }
+        },
+        {
+          "file": "extensions/p05-historical-versions/new-key.der",
+          "destination": "app/src/androidTest/assets/aurx-lineage/new-key.der",
+          "bytes": 1218,
+          "sha256": "c8afbbc376003797b6020c216db24cb1b29c94031e52b28569c43c8d84cb0794",
+          "after": {
+            "blob": "e1464e289265c61ba5ff6f20eaccad93166fb325",
+            "mode": "100644"
+          }
+        },
+        {
+          "file": "extensions/p05-historical-versions/old-key.der",
+          "destination": "app/src/androidTest/assets/aurx-lineage/old-key.der",
+          "bytes": 1218,
+          "sha256": "779e21e33af81a516416c6ace7759d6b7d316b7861fa894331761513f2d02c14",
+          "after": {
+            "blob": "6e15a528902b802b5ba3835f0936cfdf12409e6c",
+            "mode": "100644"
+          }
+        },
+        {
+          "file": "extensions/p05-historical-versions/old-cert.der",
+          "destination": "app/src/androidTest/assets/aurx-lineage/old-cert.der",
+          "bytes": 835,
+          "sha256": "df86607552998f241b2cb756445ae9fa6a32525c96488bd966f1822a0275c1d8",
+          "after": {
+            "blob": "5d594ae8fa7ae0e2c80aed71f1d43e087e1b1509",
+            "mode": "100644"
+          }
+        },
+        {
+          "file": "extensions/p05-historical-versions/new-cert.der",
+          "destination": "app/src/androidTest/assets/aurx-lineage/new-cert.der",
+          "bytes": 835,
+          "sha256": "f2a4263281d85bf961c24138cd6f7b6450e513f6b9f474906a65c2368ff0720c",
+          "after": {
+            "blob": "bfe38456d0dbf8e710072b12388d89282910a0a1",
+            "mode": "100644"
+          }
+        },
+        {
+          "file": "extensions/p05-historical-versions/SigningLineageAndroidTest.kt",
+          "destination": "app/src/androidTest/java/com/aurora/store/aurx/history/SigningLineageAndroidTest.kt",
+          "bytes": 4326,
+          "sha256": "4e2a0216dbf5babb3f6d251f5fb64478ce33c8ec785df725a621d0b7f73493aa",
+          "after": {
+            "blob": "ee9ca4decbc9054bfd5e6eb3deca7b771f6d6675",
+            "mode": "100644"
+          }
+        }
+      ]
+    },
+    {
+      "id": "p06-play-delivery-evidence",
+      "title": "Play delivery evidence",
+      "state": "planned",
+      "requires": [
+        "p01-persistence",
+        "p02-apk-verification",
+        "p03-download-reliability"
+      ],
+      "patches": [],
+      "extensions": []
+    },
+    {
+      "id": "p07-artifact-providers",
+      "title": "Artifact provider registry",
+      "state": "planned",
+      "requires": [
+        "p00-identity-integration"
+      ],
+      "patches": [],
+      "extensions": []
+    },
+    {
+      "id": "p08-archive-import",
+      "title": "Archive import and staging",
+      "state": "planned",
+      "requires": [
+        "p02-apk-verification",
+        "p07-artifact-providers"
+      ],
+      "patches": [],
+      "extensions": []
+    },
+    {
+      "id": "p09-import-installation",
+      "title": "Imported artifact installation",
+      "state": "planned",
+      "requires": [
+        "p04-installation-lifecycle",
+        "p08-archive-import"
+      ],
+      "patches": [],
+      "extensions": []
+    },
+    {
+      "id": "p10-functional-ui",
+      "title": "Functional feature UI",
+      "state": "planned",
+      "requires": [
+        "p03-download-reliability",
+        "p05-historical-versions",
+        "p06-play-delivery-evidence",
+        "p07-artifact-providers",
+        "p09-import-installation"
+      ],
+      "patches": [],
+      "extensions": []
+    },
+    {
+      "id": "p11-update-filtering",
+      "title": "Advanced update filtering",
+      "state": "planned",
+      "requires": [
+        "p00-identity-integration"
+      ],
+      "patches": [],
+      "extensions": []
+    },
+    {
+      "id": "p12-qualification",
+      "title": "CI and qualification",
+      "state": "planned",
+      "requires": [
+        "p00-identity-integration",
+        "p01-persistence",
+        "p02-apk-verification",
+        "p03-download-reliability",
+        "p04-installation-lifecycle",
+        "p05-historical-versions",
+        "p06-play-delivery-evidence",
+        "p07-artifact-providers",
+        "p08-archive-import",
+        "p09-import-installation",
+        "p10-functional-ui",
+        "p11-update-filtering"
+      ],
+      "patches": [],
+      "extensions": []
+    },
+    {
+      "id": "p13-release",
+      "title": "Signing and release",
+      "state": "planned",
+      "requires": [
+        "p12-qualification"
+      ],
+      "patches": [],
+      "extensions": []
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 48e3ff0276b11b680b47e05d7360dc2dbc603046..eeb55d0ddad28fa6c1c9ed40f0539101a805169c 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -234,6 +234,9 @@ dependencies {
+     // HTTP Clients
+     implementation(libs.squareup.okhttp)
+ 
++    // APK cryptographic verification on Android API 23+
++    implementation("com.github.MuntashirAkon:apksig-android:4.4.0")
++
+     // Lib-SU
+     implementation(libs.github.topjohnwu.libsu)
+ 
+diff --git a/settings.gradle.kts b/settings.gradle.kts
+index 9b265199cfd325874cc473a799cceabfe6a1d723..b9824587e1ab307762d7aea4584a651da20bb7a6 100644
+--- a/settings.gradle.kts
++++ b/settings.gradle.kts
+@@ -20,6 +20,7 @@ dependencyResolutionManagement {
+         maven("https://jitpack.io/") {
+             content {
+                 includeModule("com.github.topjohnwu.libsu", "core")
++                includeModule("com.github.MuntashirAkon", "apksig-android")
+             }
+         }
+         // Only included in huawei variants

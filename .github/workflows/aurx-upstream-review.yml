@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: AuroraStoreX Upstream Review
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: aurx-upstream-review
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHONPATH: tools
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  review:
+    if: github.repository == 'Mikeyphw/AuroraStoreX' && github.ref == 'refs/heads/custom'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      prospective: ${{ steps.review.outputs.prospective }}
+      changed: ${{ steps.review.outputs.changed }}
+      compatible: ${{ steps.review.outputs.compatible }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify checked out catalog
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Review official upstream without repinning
+        id: review
+        run: python3 -B -m aurorastorex.ci --catalog "$GITHUB_SHA" review --github-output "$GITHUB_OUTPUT" > "$RUNNER_TEMP/upstream-review.json"
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+        if: ${{ always() }}
+        with:
+          name: aurx-upstream-review-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/upstream-review.json
+          if-no-files-found: error
+  prospective-android:
+    needs: review
+    if: needs.review.outputs.changed == 'true' && needs.review.outputs.compatible == 'true'
+    uses: ./.github/workflows/aurx-android.yml
+    with:
+      prospective: ${{ needs.review.outputs.prospective }}
+      full: true
+  prospective-instrumentation:
+    needs: review
+    if: needs.review.outputs.changed == 'true' && needs.review.outputs.compatible == 'true'
+    uses: ./.github/workflows/aurx-instrumentation.yml
+    with:
+      prospective: ${{ needs.review.outputs.prospective }}
+      full: true
