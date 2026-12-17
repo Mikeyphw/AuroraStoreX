@@ -1,0 +1,567 @@
+diff --git a/app/src/main/java/com/aurora/store/aurx/download/DownloadInstallerOwnership.kt b/app/src/main/java/com/aurora/store/aurx/download/DownloadInstallerOwnership.kt
+index c7c4e9d2b69e7912b0ba727ee4611f2adb388f9f..31e8afa86c8979d9e9150bbe2ec1f8af5e596d20 100644
+--- a/app/src/main/java/com/aurora/store/aurx/download/DownloadInstallerOwnership.kt
++++ b/app/src/main/java/com/aurora/store/aurx/download/DownloadInstallerOwnership.kt
+@@ -2,6 +2,7 @@
+ package com.aurora.store.aurx.download
+ 
+ import android.content.Context
++import com.aurora.store.aurx.installation.InstallLedger
+ import com.aurora.store.data.installer.AMInstaller
+ import com.aurora.store.data.installer.MicroGInstaller
+ import com.aurora.store.data.installer.NativeInstaller
+@@ -18,6 +19,7 @@ import javax.inject.Singleton
+ @Singleton
+ class DownloadInstallerOwnership @Inject constructor(
+     @ApplicationContext private val context: Context,
++    private val ledger: InstallLedger,
+     session: SessionInstaller,
+     native: NativeInstaller,
+     root: RootInstaller,
+@@ -28,9 +30,15 @@ class DownloadInstallerOwnership @Inject constructor(
+ ) {
+     private val backends = listOf(session, native, root, service, am, shizuku, microG)
+ 
+-    internal fun owns(packageName: String, download: Download? = null): Boolean = runCatching {
++    internal suspend fun owns(packageName: String, download: Download? = null): Boolean = try {
+         val packages = setOf(packageName) + download?.sharedLibs.orEmpty().map { it.packageName }
+-        context.packageManager.packageInstaller.mySessions.any { it.appPackageName == null || it.appPackageName in packages } ||
++        ledger.get(packageName)?.phase?.active == true || ledger.external(packageName)?.phase?.active == true ||
++            ledger.ownsTarget(packageName) ||
++            context.packageManager.packageInstaller.mySessions.any { it.appPackageName == null || it.appPackageName in packages } ||
+             backends.any { backend -> packages.any { backend.isAlreadyQueued(it) } }
+-    }.getOrDefault(true)
++    } catch (failure: kotlinx.coroutines.CancellationException) {
++        throw failure
++    } catch (_: Exception) {
++        true
++    }
+ }
+diff --git a/app/src/main/java/com/aurora/store/data/activity/InstallActivity.kt b/app/src/main/java/com/aurora/store/data/activity/InstallActivity.kt
+index f6eb62018a7bcd5740cb306488c544b24b173365..0f0ac113227b157a2d9efe84396fed4b136f7efd 100644
+--- a/app/src/main/java/com/aurora/store/data/activity/InstallActivity.kt
++++ b/app/src/main/java/com/aurora/store/data/activity/InstallActivity.kt
+@@ -12,6 +12,8 @@ import androidx.activity.enableEdgeToEdge
+ import androidx.appcompat.app.AppCompatActivity
+ import androidx.lifecycle.lifecycleScope
+ import com.aurora.extensions.TAG
++import com.aurora.store.aurx.installation.InstallLedger
++import com.aurora.store.aurx.installation.ManagedSessionInstaller
+ import com.aurora.store.data.installer.SessionInstaller
+ import com.aurora.store.data.helper.DownloadHelper
+ import dagger.hilt.android.AndroidEntryPoint
+@@ -27,12 +29,29 @@ class InstallActivity : AppCompatActivity() {
+     @Inject
+     lateinit var downloadHelper: DownloadHelper
+ 
++    @Inject
++    lateinit var installLedger: InstallLedger
++
++    @Inject
++    lateinit var managedSession: ManagedSessionInstaller
++
+     private lateinit var sessionCallback: SessionCallback
+ 
+     override fun onCreate(savedInstanceState: Bundle?) {
+         enableEdgeToEdge()
+         super.onCreate(savedInstanceState)
+ 
++        if (intent.action == ManagedSessionInstaller.CONFIRM_ACTION) {
++            lifecycleScope.launch {
++                try {
++                    managedSession.confirmation(intent)?.let { startActivity(it) }
++                } finally {
++                    finish()
++                }
++            }
++            return
++        }
++
+         val targetPackage = intent.getStringExtra(DownloadHelper.PACKAGE_NAME)
+         val version = intent.getLongExtra(DownloadHelper.VERSION_CODE, -1L)
+         val generation = intent.getLongExtra(DownloadHelper.ATTEMPT_GENERATION, -1L)
+@@ -49,9 +68,15 @@ class InstallActivity : AppCompatActivity() {
+                 override fun onProgressChanged(sessionId: Int, progress: Float) {}
+ 
+                 override fun onFinished(sessionId: Int, success: Boolean) {
+-                    if (sessionInstaller.currentSessionId == sessionId) {
+-                        Log.i(TAG, "Install finished with status code: $success")
+-                        finish()
++                    lifecycleScope.launch {
++                        val record = installLedger.get(targetPackage)
++                        val managed = record != null && record.version == version && record.generation == generation
++                        if ((managed && record?.session == sessionId) ||
++                            (!managed && sessionInstaller.currentSessionId == sessionId)
++                        ) {
++                            Log.i(TAG, "Install finished with status code: $success")
++                            finish()
++                        }
+                     }
+                 }
+             }
+diff --git a/app/src/main/java/com/aurora/store/data/helper/DownloadHelper.kt b/app/src/main/java/com/aurora/store/data/helper/DownloadHelper.kt
+index be2004b455b6315256a0e2dc8e3c2b1c650aacdd..d85fd9fae61c4c4d8b1e77f1cb166575a97656e2 100644
+--- a/app/src/main/java/com/aurora/store/data/helper/DownloadHelper.kt
++++ b/app/src/main/java/com/aurora/store/data/helper/DownloadHelper.kt
+@@ -27,6 +27,9 @@ import com.aurora.store.aurx.download.DownloadInstallerOwnership
+ import com.aurora.store.aurx.download.DownloadLease
+ import com.aurora.store.aurx.download.DownloadVerification
+ import com.aurora.store.aurx.download.TransferPolicy
++import com.aurora.store.aurx.installation.InstallLedger
++import com.aurora.store.aurx.installation.ManagedExternalInstaller
++import com.aurora.store.aurx.installation.ManagedSessionInstaller
+ import com.aurora.store.data.AccountRepository
+ import com.aurora.store.data.event.InstallerEvent
+ import com.aurora.store.data.installer.AppInstaller
+@@ -67,6 +70,9 @@ class DownloadHelper @Inject constructor(
+     private val ownership: DownloadInstallerOwnership,
+     private val appInstaller: AppInstaller,
+     private val sessionInstaller: SessionInstaller,
++    private val installLedger: InstallLedger,
++    private val managedExternal: ManagedExternalInstaller,
++    private val managedSession: ManagedSessionInstaller,
+     private val accountRepository: AccountRepository
+ ) {
+ 
+@@ -128,6 +134,8 @@ class DownloadHelper @Inject constructor(
+      */
+     fun init() {
+         AuroraApp.scope.launch {
++            managedSession.reconcile()
++            managedExternal.reconcile()
+             val downloads = downloadDao.downloads().firstOrNull() ?: emptyList()
+             finalizeStaleSelfUpdate(downloads)
+             recoverStalledInstalls(downloads)
+@@ -138,7 +146,7 @@ class DownloadHelper @Inject constructor(
+         }
+     }
+ 
+-    private fun hasInstallerOwner(download: Download): Boolean = ownership.owns(download.packageName, download)
++    private suspend fun hasInstallerOwner(download: Download): Boolean = ownership.owns(download.packageName, download)
+ 
+     private suspend fun recoverStalledInstalls(downloads: List<Download>) = withContext(Dispatchers.IO) {
+         for (entry in downloads.filter { it.status == DownloadStatus.COMPLETED }) {
+@@ -148,8 +156,7 @@ class DownloadHelper @Inject constructor(
+                 if (current.downloadedAt != entry.downloadedAt || current.versionCode != entry.versionCode ||
+                     current.status != DownloadStatus.COMPLETED || hasInstallerOwner(current)) return@use
+                 if (PackageUtil.isInstalled(context, current.packageName, current.versionCode)) {
+-                    downloadDao.transitionAttempt(current.packageName, current.versionCode, current.downloadedAt,
+-                        current.status, DownloadStatus.INSTALLED)
++                    installLedger.legacyTransition(current, DownloadStatus.INSTALLED)
+                 } else if (verification.hasCompleteFiles(context, current)) {
+                     downloadDao.transitionAttempt(current.packageName, current.versionCode, current.downloadedAt,
+                         current.status, DownloadStatus.AWAITING_INSTALL)
+@@ -178,9 +185,8 @@ class DownloadHelper @Inject constructor(
+                 val current = getDownload(entry.packageName) ?: return@use
+                 if (current.versionCode != entry.versionCode || current.downloadedAt != entry.downloadedAt ||
+                     current.status != DownloadStatus.AWAITING_INSTALL || hasInstallerOwner(current)) return@use
+-                if (PackageUtil.isInstalled(context, current.packageName, current.versionCode)) {
+-                    downloadDao.transitionAttempt(current.packageName, current.versionCode, current.downloadedAt,
+-                        current.status, DownloadStatus.INSTALLED)
++                if (!installLedger.managed(current) && PackageUtil.isInstalled(context, current.packageName, current.versionCode)) {
++                    installLedger.legacyTransition(current, DownloadStatus.INSTALLED)
+                 } else if (!verification.hasCompleteFiles(context, current)) {
+                     requeueMissing(current)
+                 } else if (attemptTag(current) !in checkedPending) {
+@@ -218,7 +224,7 @@ class DownloadHelper @Inject constructor(
+                 PackageUtil.isInstalled(context, it.packageName, it.versionCode)
+         }?.let {
+             Log.i(TAG, "Finalizing stale self-update install for ${it.packageName}")
+-            downloadDao.transitionAttempt(it.packageName, it.versionCode, it.downloadedAt, it.status, DownloadStatus.INSTALLED)
++            installLedger.legacyTransition(it, DownloadStatus.INSTALLED)
+             WorkManager.getInstance(context)
+                 .cancelAllWorkByTag(attemptTag(it))
+         }
+@@ -237,16 +243,31 @@ class DownloadHelper @Inject constructor(
+      */
+     private fun observeInstalls() {
+         AuroraApp.events.installerEvent.onEach { event ->
+-            val existing = getDownload(event.packageName) ?: return@onEach
++            val existing = getDownload(event.packageName)
++            // A shared library normally has no download row of its own. Its package event
++            // must still drive reconciliation of the owning chain.
++            if (installLedger.ownsTarget(event.packageName)) {
++                managedExternal.reconcile()
++                managedSession.reconcile()
++                return@onEach
++            }
++            if (existing == null) return@onEach
++            if (installLedger.managed(existing)) {
++                // A package broadcast is a trigger, never installation evidence. The external
++                // ledger only completes after comparing all installed APK digests.
++                managedExternal.reconcile()
++                managedSession.reconcile()
++                return@onEach
++            }
+             when (event) {
+                 is InstallerEvent.Installing -> if (existing.status == DownloadStatus.COMPLETED) {
+-                    downloadDao.transitionAttempt(existing.packageName, existing.versionCode, existing.downloadedAt, existing.status, DownloadStatus.INSTALLING)
++                    installLedger.legacyTransition(existing, DownloadStatus.INSTALLING)
+                 }
+ 
+                 is InstallerEvent.Installed -> if (existing.status in DownloadStatus.installerStates &&
+                     existing.status != DownloadStatus.INSTALLED &&
+                     PackageUtil.isInstalled(context, existing.packageName, existing.versionCode)) {
+-                    downloadDao.transitionAttempt(existing.packageName, existing.versionCode, existing.downloadedAt, existing.status, DownloadStatus.INSTALLED)
++                    installLedger.legacyTransition(existing, DownloadStatus.INSTALLED)
+                 }
+ 
+                 is InstallerEvent.Failed -> if (
+@@ -255,8 +276,8 @@ class DownloadHelper @Inject constructor(
+                         DownloadStatus.AWAITING_INSTALL
+                     )
+                 ) {
+-                    downloadDao.transitionAttempt(
+-                        existing.packageName, existing.versionCode, existing.downloadedAt, existing.status,
++                    installLedger.legacyTransition(
++                        existing,
+                         if (existing.hasDownloadedFiles(context)) {
+                             DownloadStatus.AWAITING_INSTALL
+                         } else {
+@@ -319,6 +340,8 @@ class DownloadHelper @Inject constructor(
+                         }
+                     }
+                 }
++                managedSession.reconcile()
++                managedExternal.reconcile()
+                 recoverStalledInstalls(list)
+                 recoverMissingPending(list)
+                 if (list.none { it.status in DownloadStatus.processing }) {
+@@ -420,6 +443,9 @@ class DownloadHelper @Inject constructor(
+     suspend fun installPendingSession(packageName: String, versionCode: Long, generation: Long): Boolean =
+         installPendingExact(packageName, versionCode, generation, true)
+ 
++    suspend fun installPendingGeneration(packageName: String, versionCode: Long, generation: Long): Boolean =
++        installPendingExact(packageName, versionCode, generation, false)
++
+     private suspend fun installPendingExact(
+         packageName: String, versionCode: Long?, generation: Long?, sessionOnly: Boolean
+     ): Boolean = withContext(Dispatchers.IO) {
+@@ -428,6 +454,14 @@ class DownloadHelper @Inject constructor(
+         lease.use {
+             val existing = getDownload(packageName) ?: return@withContext false
+             if (versionCode != null && (existing.versionCode != versionCode || existing.downloadedAt != generation)) return@withContext false
++            if (existing.status == DownloadStatus.AWAITING_INSTALL &&
++                installLedger.external(packageName)?.let { it.matches(existing) && it.phase.active } == true) {
++                return@withContext managedExternal.resumePending(existing)
++            }
++            if (existing.status == DownloadStatus.AWAITING_INSTALL && installLedger.managed(existing) &&
++                installLedger.get(existing.packageName)?.phase?.active == true) {
++                return@withContext managedSession.reopenPending(existing)
++            }
+             if (existing.status !in setOf(DownloadStatus.COMPLETED, DownloadStatus.AWAITING_INSTALL) ||
+                 hasInstallerOwner(existing)) return@withContext false
+             if (!verification.hasCompleteFiles(context, existing)) {
+@@ -437,12 +471,20 @@ class DownloadHelper @Inject constructor(
+             try {
+                 val install = verification.installSnapshot(context, existing)
+                 verification.verify(context, install)
+-                if (downloadDao.transitionAttempt(packageName, existing.versionCode, existing.downloadedAt,
+-                        existing.status, DownloadStatus.INSTALLING) != 1) return@withContext false
++                val external = installLedger.external(existing.packageName)?.takeIf { it.matches(existing) }
++                val installer = if (external == null && (sessionOnly || installLedger.managed(existing))) sessionInstaller
++                    else appInstaller.getPreferredInstaller(notifyOnFallback = true)
++                val backend = managedExternal.backend(installer)
++                if (external != null && backend != external.backend) return@withContext false
+                 NotificationUtil.clearAppNotification(context, packageName)
+-                val installer = if (sessionOnly) sessionInstaller else appInstaller.getPreferredInstaller(notifyOnFallback = true)
+-                installer.install(install)
+-                true
++                if (installer is SessionInstaller) {
++                    managedSession.install(install)
++                } else if (backend != null) {
++                    managedExternal.install(install, backend)
++                } else {
++                    // Refuse any unrecognized backend rather than bypass verification.
++                    false
++                }
+             } catch (exception: kotlin.coroutines.cancellation.CancellationException) {
+                 throw exception
+             } catch (exception: Exception) {
+@@ -460,10 +502,18 @@ class DownloadHelper @Inject constructor(
+         }
+     }
+ 
+-    suspend fun dismissPendingInstall(packageName: String, versionCode: Long) {
++    suspend fun dismissPendingInstall(packageName: String, versionCode: Long, generation: Long) {
+         if (!TransferPolicy.validPackage(packageName)) return
+         val existing = getDownload(packageName) ?: return
+-        if (existing.versionCode != versionCode || existing.status != DownloadStatus.AWAITING_INSTALL) return
++        if (existing.versionCode != versionCode || existing.downloadedAt != generation || existing.status != DownloadStatus.AWAITING_INSTALL) return
++        if (installLedger.external(packageName)?.let { it.matches(existing) && it.phase.active } == true) {
++            managedExternal.cancel(existing)
++            return
++        }
++        if (installLedger.managed(existing) && installLedger.get(packageName)?.phase?.active == true) {
++            managedSession.cancel(existing)
++            return
++        }
+         withContext(Dispatchers.IO) {
+             val lease = DownloadLease.acquire(context.noBackupFilesDir, packageName) ?: return@withContext
+             lease.use {
+@@ -495,9 +545,12 @@ class DownloadHelper @Inject constructor(
+     suspend fun retryDownload(packageName: String, versionCode: Long, generation: Long) {
+         if (!TransferPolicy.validPackage(packageName) || versionCode <= 0L || generation <= 0L) return
+         val existing = getDownload(packageName) ?: return
+-        if (existing.versionCode == versionCode && existing.downloadedAt == generation &&
+-            !hasInstallerOwner(existing) && coordinator.retry(existing)
+-        ) {
++        if (existing.versionCode != versionCode || existing.downloadedAt != generation) return
++        if (existing.status == DownloadStatus.AWAITING_INSTALL && installLedger.managed(existing)) {
++            installPendingExact(packageName, versionCode, generation, true)
++            return
++        }
++        if (!hasInstallerOwner(existing) && coordinator.retry(existing)) {
+             NotificationUtil.clearAppNotification(context, packageName)
+         }
+     }
+@@ -509,6 +562,14 @@ class DownloadHelper @Inject constructor(
+     }
+ 
+     private suspend fun cancelExact(download: Download) {
++        if (installLedger.external(download.packageName)?.let { it.matches(download) && it.phase.active } == true) {
++            managedExternal.cancel(download)
++            return
++        }
++        if (installLedger.managed(download) && installLedger.get(download.packageName)?.phase?.active == true) {
++            managedSession.cancel(download)
++            return
++        }
+         if (download.status == DownloadStatus.COMPLETED && hasInstallerOwner(download)) return
+         if (downloadDao.cancelAttempt(download.packageName, download.versionCode, download.downloadedAt) == 1) {
+             WorkManager.getInstance(context).cancelAllWorkByTag(attemptTag(download))
+diff --git a/app/src/main/java/com/aurora/store/data/receiver/BaseInstallerStatusReceiver.kt b/app/src/main/java/com/aurora/store/data/receiver/BaseInstallerStatusReceiver.kt
+index 46130255dc99b4ac534e8385ad311c06fa321da2..c6fa37f315d5f35e9aff66f660e0ca6067368143 100644
+--- a/app/src/main/java/com/aurora/store/data/receiver/BaseInstallerStatusReceiver.kt
++++ b/app/src/main/java/com/aurora/store/data/receiver/BaseInstallerStatusReceiver.kt
+@@ -15,6 +15,8 @@ import androidx.core.content.IntentCompat
+ import com.aurora.extensions.TAG
+ import com.aurora.extensions.runOnUiThread
+ import com.aurora.store.AuroraApp
++import com.aurora.store.aurx.installation.InstallLedger
++import com.aurora.store.aurx.installation.ManagedSessionInstaller
+ import com.aurora.store.data.event.InstallerEvent
+ import com.aurora.store.data.installer.AppInstaller.Companion.ACTION_INSTALL_STATUS
+ import com.aurora.store.data.installer.AppInstaller.Companion.EXTRA_DISPLAY_NAME
+@@ -29,18 +31,50 @@ import dagger.hilt.EntryPoint
+ import dagger.hilt.InstallIn
+ import dagger.hilt.android.EntryPointAccessors
+ import dagger.hilt.components.SingletonComponent
++import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
+ 
+ @EntryPoint
+ @InstallIn(SingletonComponent::class)
+ internal interface InstallerStatusEntryPoint {
+     fun downloadDao(): DownloadDao
++    fun installLedger(): InstallLedger
++    fun managedSessionInstaller(): ManagedSessionInstaller
+ }
+ 
+ abstract class BaseInstallerStatusReceiver : BroadcastReceiver() {
+ 
+     override fun onReceive(context: Context?, intent: Intent?) {
+-        if (context != null && intent?.action == ACTION_INSTALL_STATUS) {
++        if (context == null || intent?.action != ACTION_INSTALL_STATUS) return
++        val services = EntryPointAccessors.fromApplication(context, InstallerStatusEntryPoint::class.java)
++        val pending = goAsync()
++        AuroraApp.scope.launch(Dispatchers.IO) {
++            try {
++                if (intent.data?.scheme == ManagedSessionInstaller.SCHEME) {
++                    if (services.managedSessionInstaller().handle(intent)) {
++                        withContext(Dispatchers.Main) {
++                            doAppropriatePrompt(context, intent, intent.getIntExtra(EXTRA_SESSION_ID, -1))
++                        }
++                    }
++                } else {
++                    val name = intent.getStringExtra(EXTRA_PACKAGE_NAME) ?: return@launch
++                    if (!services.installLedger().managedCurrent(name)) {
++                        withContext(Dispatchers.Main) { receiveLegacy(context, intent) }
++                    }
++                }
++            } catch (failure: kotlinx.coroutines.CancellationException) {
++                throw failure
++            } catch (failure: Exception) {
++                Log.w(TAG, "Installation status reconciliation failed (${failure.javaClass.simpleName})")
++            } finally {
++                pending.finish()
++            }
++        }
++    }
++
++    private fun receiveLegacy(context: Context, intent: Intent) {
++        run {
+             val packageName = intent.getStringExtra(EXTRA_PACKAGE_NAME) ?: return
+             val displayName = intent.getStringExtra(EXTRA_DISPLAY_NAME) ?: packageName
+ 
+@@ -84,9 +118,8 @@ abstract class BaseInstallerStatusReceiver : BroadcastReceiver() {
+     }
+ 
+     private fun parkAwaitingInstall(context: Context, packageName: String, versionCode: Long) {
+-        val downloadDao = EntryPointAccessors
+-            .fromApplication(context, InstallerStatusEntryPoint::class.java)
+-            .downloadDao()
++        val services = EntryPointAccessors.fromApplication(context, InstallerStatusEntryPoint::class.java)
++        val downloadDao = services.downloadDao()
+ 
+         AuroraApp.scope.launch {
+             runCatching {
+@@ -94,8 +127,7 @@ abstract class BaseInstallerStatusReceiver : BroadcastReceiver() {
+                 // A stale session can report back while a newer version is mid-download; parking
+                 // the row then would clobber that download and free the serialization slot.
+                 if (existing.versionCode == versionCode && existing.status == DownloadStatus.INSTALLING) {
+-                    downloadDao.transitionAttempt(packageName, versionCode, existing.downloadedAt,
+-                        DownloadStatus.INSTALLING, DownloadStatus.AWAITING_INSTALL)
++                    services.installLedger().legacyTransition(existing, DownloadStatus.AWAITING_INSTALL)
+                 }
+             }.onFailure { Log.e(TAG, "Failed to park $packageName", it) }
+         }
+@@ -133,6 +165,8 @@ abstract class BaseInstallerStatusReceiver : BroadcastReceiver() {
+             launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+ 
+             if (!AuroraApp.isForeground) {
++                // The managed path already published an exact, durable confirmation token.
++                if (intent.data?.scheme == ManagedSessionInstaller.SCHEME) return@runOnUiThread
+                 Log.i(TAG, "Aurora is backgrounded, notifying instead of prompting")
+                 val packageName = intent.getStringExtra(EXTRA_PACKAGE_NAME) ?: return@runOnUiThread
+                 NotificationUtil.notifyInstallPrompt(
+diff --git a/app/src/main/java/com/aurora/store/data/work/DownloadWorker.kt b/app/src/main/java/com/aurora/store/data/work/DownloadWorker.kt
+index 6e411037fc620df42c4975b14a4d0418a5f92879..742f958e86dde6f2306f9624aeac1f8665440118 100644
+--- a/app/src/main/java/com/aurora/store/data/work/DownloadWorker.kt
++++ b/app/src/main/java/com/aurora/store/data/work/DownloadWorker.kt
+@@ -45,7 +45,10 @@ import com.aurora.store.aurx.persistence.AttemptRecord
+ import com.aurora.store.data.AccountRepository
+ import com.aurora.store.data.event.InstallerEvent
+ import com.aurora.store.data.helper.DownloadHelper
++import com.aurora.store.aurx.installation.ManagedExternalInstaller
++import com.aurora.store.aurx.installation.ManagedSessionInstaller
+ import com.aurora.store.data.installer.AppInstaller
++import com.aurora.store.data.installer.SessionInstaller
+ import com.aurora.store.data.model.Algorithm
+ import com.aurora.store.data.model.DownloadInfo
+ import com.aurora.store.data.model.DownloadStatus
+@@ -99,6 +102,8 @@ class DownloadWorker @AssistedInject constructor(
+     private val verification: DownloadVerification,
+     private val ownership: DownloadInstallerOwnership,
+     private val appInstaller: AppInstaller,
++    private val managedExternal: ManagedExternalInstaller,
++    private val managedSession: ManagedSessionInstaller,
+     private val okHttpClient: OkHttpClient,
+     private val httpEngine: HttpEngine,
+     private val playClient: PlayClient,
+@@ -438,8 +443,16 @@ class DownloadWorker @AssistedInject constructor(
+                 // so the user sees a clean "Downloading -> Installing" progression instead of
+                 // a stale download bar lingering at 100%.
+                 if (isStopped || ownership.owns(download.packageName, download)) return@withContext Result.success()
+-                notifyStatus(DownloadStatus.INSTALLING, isProgress = true)
+-                appInstaller.getPreferredInstaller(notifyOnFallback = true).install(download)
++                val installer = appInstaller.getPreferredInstaller(notifyOnFallback = true)
++                val backend = managedExternal.backend(installer)
++                if (installer is SessionInstaller) {
++                    if (!managedSession.install(download)) return@withContext Result.failure()
++                } else if (backend != null) {
++                    if (!managedExternal.install(download, backend)) return@withContext Result.failure()
++                } else {
++                    // No backend may reopen mutable cache files outside the managed pipeline.
++                    return@withContext Result.failure()
++                }
+                 Result.success()
+             } catch (exception: Exception) {
+                 Log.e(TAG, "Failed to install ${download.packageName}", exception)
+diff --git a/app/src/main/java/com/aurora/store/viewmodel/downloads/DownloadsViewModel.kt b/app/src/main/java/com/aurora/store/viewmodel/downloads/DownloadsViewModel.kt
+index 5805bcf000639b274206e2bd703221e392aab20e..cfabe060d5d444dc58da160ba904b511ed1da03b 100644
+--- a/app/src/main/java/com/aurora/store/viewmodel/downloads/DownloadsViewModel.kt
++++ b/app/src/main/java/com/aurora/store/viewmodel/downloads/DownloadsViewModel.kt
+@@ -7,18 +7,15 @@ package com.aurora.store.viewmodel.downloads
+ 
+ import android.content.Context
+ import android.net.Uri
+-import android.util.Log
+ import androidx.lifecycle.ViewModel
+ import androidx.lifecycle.viewModelScope
+ import androidx.paging.PagingData
+ import androidx.paging.cachedIn
+-import com.aurora.extensions.TAG
+ import com.aurora.store.compose.ui.commons.SortOrder
+ import com.aurora.store.compose.ui.downloads.DownloadSort
+ import com.aurora.store.compose.ui.downloads.loadDownloadSort
+ import com.aurora.store.compose.ui.downloads.save
+ import com.aurora.store.data.helper.DownloadHelper
+-import com.aurora.store.data.installer.AppInstaller
+ import com.aurora.store.data.paging.GenericPagingSource.Companion.pager
+ import com.aurora.store.data.room.download.Download
+ import com.aurora.store.data.work.ExportWorker
+@@ -37,7 +34,6 @@ import kotlinx.coroutines.launch
+ @HiltViewModel
+ class DownloadsViewModel @Inject constructor(
+     private val downloadHelper: DownloadHelper,
+-    private val appInstaller: AppInstaller,
+     @ApplicationContext private val context: Context
+ ) : ViewModel() {
+ 
+@@ -88,10 +84,8 @@ class DownloadsViewModel @Inject constructor(
+     }
+ 
+     fun install(download: Download) {
+-        try {
+-            appInstaller.getPreferredInstaller(notifyOnFallback = true).install(download)
+-        } catch (exception: Exception) {
+-            Log.e(TAG, "Failed to install ${download.packageName}", exception)
++        viewModelScope.launch(NonCancellable) {
++            downloadHelper.installPendingGeneration(download.packageName, download.versionCode, download.downloadedAt)
+         }
+     }
+ 
+diff --git a/app/src/main/java/com/aurora/store/viewmodel/notifications/NotificationsViewModel.kt b/app/src/main/java/com/aurora/store/viewmodel/notifications/NotificationsViewModel.kt
+index 9b5a0c2bfb655729f1745230c16114bf87441049..2632fdc6c7a7cca0dc733fa101ffcea2776bdb7a 100644
+--- a/app/src/main/java/com/aurora/store/viewmodel/notifications/NotificationsViewModel.kt
++++ b/app/src/main/java/com/aurora/store/viewmodel/notifications/NotificationsViewModel.kt
+@@ -84,7 +84,8 @@ class NotificationsViewModel @Inject constructor(
+             when (entry) {
+                 is NotificationEntry.PendingInstall -> downloadHelper.dismissPendingInstall(
+                     entry.download.packageName,
+-                    entry.download.versionCode
++                    entry.download.versionCode,
++                    entry.download.downloadedAt
+                 )
+ 
+                 is NotificationEntry.Remote -> notificationDao.delete(entry.id)
+diff --git a/app/src/main/res/xml/backup_rules.xml b/app/src/main/res/xml/backup_rules.xml
+index 16927c515d08d0f3e1181e7a98fa0dd8bb8ea414..e19040b0fefc96c51a89a94220851fe40d86cdcc 100644
+--- a/app/src/main/res/xml/backup_rules.xml
++++ b/app/src/main/res/xml/backup_rules.xml
+@@ -8,6 +8,9 @@
+         <exclude
+             domain="file"
+             path="Downloads/" />
++        <exclude
++            domain="file"
++            path="aurx-install-handoffs/" />
+         <exclude
+             domain="external"
+             path="Downloads/" />
+@@ -16,6 +19,9 @@
+         <exclude
+             domain="file"
+             path="Downloads/" />
++        <exclude
++            domain="file"
++            path="aurx-install-handoffs/" />
+         <exclude
+             domain="external"
+             path="Downloads/" />
+diff --git a/app/src/main/res/xml/backup_rules_legacy.xml b/app/src/main/res/xml/backup_rules_legacy.xml
+index ac5762362ba5282a26ad83356c9cb92076d1b1a3..d26bfa9985e4f99ec7d41d67142d64cc446b2bb8 100644
+--- a/app/src/main/res/xml/backup_rules_legacy.xml
++++ b/app/src/main/res/xml/backup_rules_legacy.xml
+@@ -7,6 +7,9 @@
+     <exclude
+         domain="file"
+         path="Downloads/" />
++    <exclude
++        domain="file"
++        path="aurx-install-handoffs/" />
+     <exclude
+         domain="external"
+         path="Downloads/" />

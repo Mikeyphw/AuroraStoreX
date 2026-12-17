@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="aurx_historical_dependencies_unknown">Exact shared-library versions are unavailable for this release. The request was not queued.</string>
+    <string name="aurx_downgrade_title">Review app downgrade</string>
+    <string name="aurx_downgrade_message">%1$s: installed version %2$d → requested version %3$d. Backend: %4$s. An older app may fail to read newer app data, lose data or have security vulnerabilities. Approval applies only to these verified APKs, installed identity and download attempt, for ten minutes. Back up important data before continuing. No APK or app-data backup is created. Only debuggable apps or a positively identified debug Android build on a single-user device can proceed. Android may still refuse the install.</string>
+    <string name="aurx_downgrade_approve">Attempt downgrade</string>
+    <string name="aurx_downgrade_revoke">Revoke approval</string>
+    <string name="aurx_downgrade_saved">Downgrade attempt accepted for processing. Check the installation status.</string>
+    <string name="aurx_downgrade_revoked">Downgrade approval revoked.</string>
+    <string name="aurx_downgrade_unavailable">Downgrade unavailable, stale or not acknowledged. Check installation status before retrying.</string>
+</resources>

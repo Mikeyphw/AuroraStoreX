@@ -1,0 +1,9 @@
+{
+  "commit": "bcd6a76bf5131e9ef12615bfb008fb7483ad2621",
+  "object_format": "sha1",
+  "ref": "refs/heads/master",
+  "repository": "AuroraOSS/AuroraStore",
+  "schema": "aurorastorex.upstream-lock.v1",
+  "tree": "b6632b15663f95e91eeb0daa96e81847a83b332c",
+  "url": "https://github.com/AuroraOSS/AuroraStore.git"
+}

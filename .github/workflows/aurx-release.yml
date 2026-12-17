@@ -1,0 +1,233 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: AuroraStoreX Protected Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_draft:
+        description: Create a draft GitHub release after signing
+        type: boolean
+        default: false
+      tag:
+        description: Unique release tag, required for draft publication
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aurx-protected-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHONPATH: tools
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  admission:
+    if: github.repository == 'Mikeyphw/AuroraStoreX' && github.ref == 'refs/heads/custom'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify checked out catalog
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Require release feature and exact full stack
+        run: |
+          set -euo pipefail
+          python3 -B -m aurorastorex.ci --catalog "$GITHUB_SHA" prepare --selection all --release --destination "$RUNNER_TEMP/admitted"
+          python3 -B -m unittest discover -s tests/aurorastorex -v
+          python3 -B -m aurorastorex --catalog "$GITHUB_SHA" qualify
+  android:
+    needs: admission
+    uses: ./.github/workflows/aurx-android.yml
+    with:
+      full: true
+  instrumentation:
+    needs: admission
+    uses: ./.github/workflows/aurx-instrumentation.yml
+    with:
+      full: true
+  build:
+    needs: [android, instrumentation]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify checked out catalog
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Generate exact standalone source
+        id: source
+        env:
+          SELECTION: all
+          PROSPECTIVE: ''
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/evidence"
+          args=()
+          [[ -z "$PROSPECTIVE" ]] || args+=(--prospective "$PROSPECTIVE")
+          python3 -B -m aurorastorex.ci --catalog "$GITHUB_SHA" prepare --release --selection "$SELECTION" --destination "$RUNNER_TEMP/source" "${args[@]}" > "$RUNNER_TEMP/evidence/source.json"
+          python3 - "$RUNNER_TEMP/evidence/source.json" "$GITHUB_OUTPUT" <<'PYCODE'
+          import json,sys
+          p=json.load(open(sys.argv[1]))['policy']
+          with open(sys.argv[2],'a') as f:
+              for key in ('java','platform','build_tools','emulator'):
+                  f.write(f'{key}={p[key]}\n')
+          PYCODE
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: ${{ steps.source.outputs.java }}
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
+      - name: Install exact SDK packages
+        env:
+          PLATFORM: ${{ steps.source.outputs.platform }}
+          BUILD_TOOLS: ${{ steps.source.outputs.build_tools }}
+        run: |
+          set -euo pipefail
+          sdkmanager --install "platforms;$PLATFORM" "build-tools;$BUILD_TOOLS"
+          test -f "$ANDROID_SDK_ROOT/platforms/$PLATFORM/android.jar"
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          cache-disabled: true
+      - name: Build unsigned release APK
+        working-directory: ${{ runner.temp }}/source
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon --max-workers=2 :app:assembleVanillaRelease
+      - name: Seal unsigned release artifact
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/source"
+          apk="$src/app/build/outputs/apk/vanilla/release/app-vanilla-release-unsigned.apk"
+          python3 -B -m aurorastorex.ci --catalog "$GITHUB_SHA" seal --checkout "$src" --source "$RUNNER_TEMP/evidence/source.json" --lane release --expected-selection all --output "$RUNNER_TEMP/evidence/result.json" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --artifact "$apk"
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+        with:
+          name: aurx-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence/
+          if-no-files-found: error
+          retention-days: 7
+  sign:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: aurorastorex-release
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
+      - name: Download and verify exact-run unsigned source evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" --name "aurx-unsigned-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --dir "$RUNNER_TEMP/unsigned"
+          python3 - "$RUNNER_TEMP/unsigned" <<'PYCODE'
+          import hashlib,json,os,sys
+          from pathlib import Path
+          root=Path(sys.argv[1]); r=json.loads((root/'result.json').read_bytes())
+          assert r['status']=='PASS' and r['lane']=='release'
+          assert r['source']['catalog']==os.environ['GITHUB_SHA'] and r['run_id']==os.environ['GITHUB_RUN_ID'] and r['run_attempt']==os.environ['GITHUB_RUN_ATTEMPT']
+          assert r['source']['selection']=='all' and not r['source']['prospective']
+          assert set(r['artifacts'])=={'app-vanilla-release-unsigned.apk'}
+          for name,pin in r['artifacts'].items():
+              b=(root/name).read_bytes(); assert len(b)==pin['bytes'] and hashlib.sha256(b).hexdigest()==pin['sha256']
+          PYCODE
+          tools=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["source"]["policy"]["build_tools"])' "$RUNNER_TEMP/unsigned/result.json")
+          [[ "$tools" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          sdkmanager --install "build-tools;$tools"
+          echo "AURX_BUILD_TOOLS=$tools" >> "$GITHUB_ENV"
+      - name: Sign and verify certificate and package identity
+        env:
+          KEYSTORE_B64: ${{ secrets.AURX_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.AURX_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.AURX_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.AURX_KEY_ALIAS }}
+          EXPECTED_CERT: ${{ vars.AURX_SIGNER_SHA256 }}
+          EXPECTED_PACKAGE: ${{ vars.AURX_RELEASE_PACKAGE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${KEYSTORE_B64:?missing keystore}" "${STORE_PASSWORD:?missing store password}" "${KEY_PASSWORD:?missing key password}" "${KEY_ALIAS:?missing alias}" "${EXPECTED_CERT:?missing certificate pin}" "${EXPECTED_PACKAGE:?missing package identity}"
+          [[ "$EXPECTED_CERT" =~ ^[a-fA-F0-9]{64}$ ]]
+          [[ "$EXPECTED_PACKAGE" =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$ ]]
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$tmp/key.jks"
+          unset KEYSTORE_B64
+          tools="$ANDROID_SDK_ROOT/build-tools/$AURX_BUILD_TOOLS"
+          mkdir "$RUNNER_TEMP/signed"
+          apk="$RUNNER_TEMP/signed/AuroraStoreX.apk"
+          "$tools/zipalign" -P 16 -f 4 "$RUNNER_TEMP/unsigned/app-vanilla-release-unsigned.apk" "$tmp/aligned.apk"
+          "$tools/apksigner" sign --ks "$tmp/key.jks" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --out "$apk" "$tmp/aligned.apk"
+          unset STORE_PASSWORD KEY_PASSWORD
+          "$tools/apksigner" verify --verbose --print-certs "$apk" > "$RUNNER_TEMP/signed/signature.txt"
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          "$tools/aapt2" dump badging "$apk" > "$RUNNER_TEMP/signed/badging.txt"
+          python3 - "$RUNNER_TEMP" <<'PYCODE'
+          import hashlib,json,os,re,sys
+          from pathlib import Path
+          root=Path(sys.argv[1]); signed=root/'signed'; apk=signed/'AuroraStoreX.apk'
+          certs=re.findall(r'Signer #\d+ certificate SHA-256 digest: ([a-fA-F0-9]+)',(signed/'signature.txt').read_text())
+          assert [c.lower() for c in certs]==[os.environ['EXPECTED_CERT'].lower()]
+          package=re.search(r"^package: name='([^']+)'",(signed/'badging.txt').read_text(),re.M).group(1)
+          assert package==os.environ['EXPECTED_PACKAGE']
+          receipt=json.loads((root/'unsigned/result.json').read_bytes())
+          b=apk.read_bytes(); receipt.update(signed_apk={'name':apk.name,'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest(),'certificate_sha256':certs[0].lower(),'package':package},release_qualified=False,publication='CANDIDATE_ONLY')
+          (signed/'provenance.json').write_text(json.dumps(receipt,sort_keys=True,indent=2)+'\n')
+          PYCODE
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+        with:
+          name: aurx-signed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/signed/
+          if-no-files-found: error
+          retention-days: 30
+  publish-draft:
+    needs: sign
+    if: inputs.publish_draft && github.repository == 'Mikeyphw/AuroraStoreX' && github.ref == 'refs/heads/custom'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Verify signed candidate and create draft only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^aurx-v[0-9][0-9A-Za-z.+-]*$ ]]
+          gh run download "$GITHUB_RUN_ID" --name "aurx-signed-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --dir "$RUNNER_TEMP/signed"
+          python3 - "$RUNNER_TEMP/signed" <<'PYCODE'
+          import hashlib,json,os,sys
+          from pathlib import Path
+          root=Path(sys.argv[1]); r=json.loads((root/'provenance.json').read_bytes()); p=r['signed_apk']
+          assert r['status']=='PASS' and r['lane']=='release' and r['publication']=='CANDIDATE_ONLY'
+          assert r['source']['catalog']==os.environ['GITHUB_SHA'] and r['run_id']==os.environ['GITHUB_RUN_ID'] and r['run_attempt']==os.environ['GITHUB_RUN_ATTEMPT']
+          assert p['name']=='AuroraStoreX.apk' and r['release_qualified'] is False
+          b=(root/p['name']).read_bytes(); assert len(b)==p['bytes'] and hashlib.sha256(b).hexdigest()==p['sha256']
+          PYCODE
+          # Require absence of the release, and atomically claim a new tag.
+          # A concurrent tag creator cannot redirect this release to another SHA.
+          if gh api --include "repos/$GH_REPO/releases/tags/$TAG" > "$RUNNER_TEMP/tag-check.txt" 2>&1; then exit 1; fi
+          grep -Eq '^HTTP/[0-9.]+ 404([[:space:]]|$)' "$RUNNER_TEMP/tag-check.txt"
+          gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" > "$RUNNER_TEMP/tag-created.json"
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.sha')" = "$GITHUB_SHA"
+          gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes "Signed candidate for catalog $GITHUB_SHA. Physical device and final release acceptance remain separate." "$RUNNER_TEMP/signed/AuroraStoreX.apk" "$RUNNER_TEMP/signed/provenance.json"

@@ -1,0 +1,3 @@
+# M07 personal-fork scope revision
+
+Supersedes mandatory APK checkpoint and rollback plans in earlier M07 documents. Historical metadata resolution, exact version and library validation, cryptographic signing lineage, supported Root/Shizuku downgrade flags and M06 reconciliation remain. One foreground confirmation warns about data loss; no backup is created. Existing small single-use consent record is retained to prevent replay across interrupted dispatch, rather than adding a second rollback ledger. Old consent fingerprints are invalidated. No archive browser, export, private data restoration or automatic rollback. Unsupported environments remain refused. Android compilation and device qualification remain pending.

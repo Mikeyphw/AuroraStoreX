@@ -1,0 +1,8 @@
+{
+  "schema": "aurorastorex.ci.v1",
+  "java": 21,
+  "platform": "android-37.0",
+  "build_tools": "36.0.0",
+  "emulator": "system-images;android-36;google_apis;x86_64",
+  "release_group": "p13-release"
+}

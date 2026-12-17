@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: CI24
+
+on:
+  pull_request:
+    branches: [custom]
+  push:
+    branches: [custom]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHONPATH: tools
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  python:
+    name: Python shard ${{ matrix.shard }}/24
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Execute exact Python shard
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/evidence"
+          python3 -B -m aurorastorex.ci24 --catalog "$GITHUB_SHA" --shard "$SHARD" --output "$RUNNER_TEMP/evidence/result.json" 2>&1 | tee "$RUNNER_TEMP/evidence/regression.log"
+      - if: ${{ always() }}
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+        with:
+          name: aurx-ci24-python-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence/
+          if-no-files-found: error
+  replay:
+    name: Exact source and profile replay
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify locked source and all feature closures twice
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/evidence"
+          python3 -B -m aurorastorex.ci --catalog "$GITHUB_SHA" audit-catalog > "$RUNNER_TEMP/evidence/catalog.json"
+          python3 -B -m aurorastorex --catalog "$GITHUB_SHA" verify > "$RUNNER_TEMP/evidence/lock.json"
+          python3 -B -m aurorastorex --catalog "$GITHUB_SHA" qualify > "$RUNNER_TEMP/evidence/qualification.json"
+      - if: ${{ always() }}
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+        with:
+          name: aurx-ci24-replay-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence/
+          if-no-files-found: error
+  android:
+    uses: ./.github/workflows/aurx-android.yml
+    with:
+      full: true
+  instrumentation:
+    uses: ./.github/workflows/aurx-instrumentation.yml
+    with:
+      full: true
+  gate:
+    name: Required CI aggregate
+    if: ${{ always() }}
+    needs: [python, replay, android, instrumentation]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PYTHON_RESULT: ${{ needs.python.result }}
+      REPLAY_RESULT: ${{ needs.replay.result }}
+      ANDROID_RESULT: ${{ needs.android.result }}
+      DEVICE_RESULT: ${{ needs.instrumentation.result }}
+    steps:
+      - name: Require all hosted qualification lanes
+        run: |
+          set -euo pipefail
+          printf 'Python=%s Replay=%s Android=%s Instrumentation=%s\n' "$PYTHON_RESULT" "$REPLAY_RESULT" "$ANDROID_RESULT" "$DEVICE_RESULT"
+          test "$PYTHON_RESULT:$REPLAY_RESULT:$ANDROID_RESULT:$DEVICE_RESULT" = success:success:success:success

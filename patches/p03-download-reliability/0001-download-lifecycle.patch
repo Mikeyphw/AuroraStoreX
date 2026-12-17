@@ -1,0 +1,1934 @@
+diff --git a/app/src/main/java/com/aurora/store/data/activity/InstallActivity.kt b/app/src/main/java/com/aurora/store/data/activity/InstallActivity.kt
+index c5c43ba7eac62280c75a070b1d3918a99895565d..f6eb62018a7bcd5740cb306488c544b24b173365 100644
+--- a/app/src/main/java/com/aurora/store/data/activity/InstallActivity.kt
++++ b/app/src/main/java/com/aurora/store/data/activity/InstallActivity.kt
+@@ -10,13 +10,13 @@ import android.os.Bundle
+ import android.util.Log
+ import androidx.activity.enableEdgeToEdge
+ import androidx.appcompat.app.AppCompatActivity
+-import androidx.core.content.IntentCompat
+-import com.aurora.Constants
++import androidx.lifecycle.lifecycleScope
+ import com.aurora.extensions.TAG
+ import com.aurora.store.data.installer.SessionInstaller
+-import com.aurora.store.data.room.download.Download
++import com.aurora.store.data.helper.DownloadHelper
+ import dagger.hilt.android.AndroidEntryPoint
+ import javax.inject.Inject
++import kotlinx.coroutines.launch
+ 
+ @AndroidEntryPoint
+ class InstallActivity : AppCompatActivity() {
+@@ -24,16 +24,21 @@ class InstallActivity : AppCompatActivity() {
+     @Inject
+     lateinit var sessionInstaller: SessionInstaller
+ 
++    @Inject
++    lateinit var downloadHelper: DownloadHelper
++
+     private lateinit var sessionCallback: SessionCallback
+ 
+     override fun onCreate(savedInstanceState: Bundle?) {
+         enableEdgeToEdge()
+         super.onCreate(savedInstanceState)
+ 
+-        val download =
+-            IntentCompat.getParcelableExtra(intent, Constants.PARCEL_DOWNLOAD, Download::class.java)
+-
+-        if (download != null) {
++        val targetPackage = intent.getStringExtra(DownloadHelper.PACKAGE_NAME)
++        val version = intent.getLongExtra(DownloadHelper.VERSION_CODE, -1L)
++        val generation = intent.getLongExtra(DownloadHelper.ATTEMPT_GENERATION, -1L)
++        val expected = android.net.Uri.Builder().scheme("aurx-download").authority("install")
++            .appendPath(targetPackage.orEmpty()).appendPath(version.toString()).appendPath(generation.toString()).build()
++        if (targetPackage != null && version > 0L && generation > 0L && intent.data == expected) {
+             sessionCallback = object : SessionCallback() {
+                 override fun onCreated(sessionId: Int) {}
+ 
+@@ -51,7 +56,9 @@ class InstallActivity : AppCompatActivity() {
+                 }
+             }
+             packageManager.packageInstaller.registerSessionCallback(sessionCallback)
+-            install(download)
++            lifecycleScope.launch {
++                if (!downloadHelper.installPendingSession(targetPackage, version, generation)) finish()
++            }
+         } else {
+             Log.e(TAG, "InstallActivity triggered without a valid download, bailing out!")
+             finish()
+@@ -59,16 +66,7 @@ class InstallActivity : AppCompatActivity() {
+     }
+ 
+     override fun onDestroy() {
+-        packageManager.packageInstaller.unregisterSessionCallback(sessionCallback)
++        if (::sessionCallback.isInitialized) packageManager.packageInstaller.unregisterSessionCallback(sessionCallback)
+         super.onDestroy()
+     }
+-
+-    private fun install(download: Download) {
+-        try {
+-            sessionInstaller.install(download)
+-        } catch (exception: Exception) {
+-            Log.e(TAG, "Failed to install $packageName")
+-            finish()
+-        }
+-    }
+ }
+diff --git a/app/src/main/java/com/aurora/store/data/helper/DownloadHelper.kt b/app/src/main/java/com/aurora/store/data/helper/DownloadHelper.kt
+index dad9024c4d9c3ef71f04dc21b868a1d57cc81c63..be2004b455b6315256a0e2dc8e3c2b1c650aacdd 100644
+--- a/app/src/main/java/com/aurora/store/data/helper/DownloadHelper.kt
++++ b/app/src/main/java/com/aurora/store/data/helper/DownloadHelper.kt
+@@ -21,9 +21,16 @@ import androidx.work.WorkRequest
+ import com.aurora.extensions.TAG
+ import com.aurora.gplayapi.model.App
+ import com.aurora.store.AuroraApp
++import com.aurora.store.aurx.download.DownloadCacheCleanup
++import com.aurora.store.aurx.download.DownloadCoordinator
++import com.aurora.store.aurx.download.DownloadInstallerOwnership
++import com.aurora.store.aurx.download.DownloadLease
++import com.aurora.store.aurx.download.DownloadVerification
++import com.aurora.store.aurx.download.TransferPolicy
+ import com.aurora.store.data.AccountRepository
+ import com.aurora.store.data.event.InstallerEvent
+ import com.aurora.store.data.installer.AppInstaller
++import com.aurora.store.data.installer.SessionInstaller
+ import com.aurora.store.data.model.DownloadSortBy
+ import com.aurora.store.data.model.DownloadStatus
+ import com.aurora.store.data.room.download.Download
+@@ -33,16 +40,20 @@ import com.aurora.store.data.room.update.Update
+ import com.aurora.store.data.work.DownloadWorker
+ import com.aurora.store.util.NotificationUtil
+ import com.aurora.store.util.PackageUtil
+-import com.aurora.store.util.PathUtil
+ import dagger.hilt.android.qualifiers.ApplicationContext
+ import java.util.concurrent.TimeUnit
+ import javax.inject.Inject
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.delay
+ import kotlinx.coroutines.flow.SharingStarted
++import kotlinx.coroutines.flow.combine
++import kotlinx.coroutines.flow.flow
+ import kotlinx.coroutines.flow.firstOrNull
+ import kotlinx.coroutines.flow.launchIn
+ import kotlinx.coroutines.flow.onEach
+ import kotlinx.coroutines.flow.stateIn
+ import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
+ 
+ /**
+  * Helper class to work with the [DownloadWorker].
+@@ -50,7 +61,12 @@ import kotlinx.coroutines.launch
+ class DownloadHelper @Inject constructor(
+     @ApplicationContext private val context: Context,
+     private val downloadDao: DownloadDao,
++    private val coordinator: DownloadCoordinator,
++    private val verification: DownloadVerification,
++    private val cacheCleanup: DownloadCacheCleanup,
++    private val ownership: DownloadInstallerOwnership,
+     private val appInstaller: AppInstaller,
++    private val sessionInstaller: SessionInstaller,
+     private val accountRepository: AccountRepository
+ ) {
+ 
+@@ -60,7 +76,11 @@ class DownloadHelper @Inject constructor(
+ 
+         private const val DOWNLOAD_APP = "DOWNLOAD_APP"
+         private const val DOWNLOAD_UPDATE = "DOWNLOAD_UPDATE"
+-        private const val VERSION_CODE = "VERSION_CODE"
++        const val VERSION_CODE = "VERSION_CODE"
++        const val ATTEMPT_GENERATION = "ATTEMPT_GENERATION"
++
++        private fun attemptTag(download: Download): String =
++            "aurx:${download.packageName}:${download.versionCode}:${download.downloadedAt}"
+     }
+ 
+     // Single stable StateFlow shared across consumers. Previously a `get()` accessor that
+@@ -90,7 +110,7 @@ class DownloadHelper @Inject constructor(
+      * One-shot read of the current download record for [packageName], if any.
+      */
+     suspend fun getDownload(packageName: String): Download? =
+-        runCatching { downloadDao.getDownload(packageName) }.getOrNull()
++        downloadDao.findDownload(packageName)
+ 
+     /**
+      * Whether [enqueue] would actually fetch files for [packageName] at [versionCode], rather
+@@ -109,26 +129,76 @@ class DownloadHelper @Inject constructor(
+     fun init() {
+         AuroraApp.scope.launch {
+             val downloads = downloadDao.downloads().firstOrNull() ?: emptyList()
+-            cancelFailedDownloads(downloads)
+             finalizeStaleSelfUpdate(downloads)
+             recoverStalledInstalls(downloads)
++            recoverMissingPending(downloads)
+         }.invokeOnCompletion {
+             observeDownloads()
+             observeInstalls()
+         }
+     }
+ 
+-    private suspend fun recoverStalledInstalls(downloads: List<Download>) {
+-        downloads.filter {
+-            it.packageName != context.packageName &&
+-                it.status in setOf(DownloadStatus.COMPLETED, DownloadStatus.INSTALLING) &&
+-                it.hasDownloadedFiles(context) &&
+-                !PackageUtil.isInstalled(context, it.packageName, it.versionCode)
+-        }.forEach {
+-            Log.i(TAG, "Recovering stalled install for ${it.packageName}")
+-            downloadDao.updateStatus(it.packageName, DownloadStatus.AWAITING_INSTALL)
+-            WorkManager.getInstance(context)
+-                .cancelAllWorkByTag("$PACKAGE_NAME:${it.packageName}")
++    private fun hasInstallerOwner(download: Download): Boolean = ownership.owns(download.packageName, download)
++
++    private suspend fun recoverStalledInstalls(downloads: List<Download>) = withContext(Dispatchers.IO) {
++        for (entry in downloads.filter { it.status == DownloadStatus.COMPLETED }) {
++            val lease = DownloadLease.acquire(context.noBackupFilesDir, entry.packageName) ?: continue
++            lease.use {
++                val current = getDownload(entry.packageName) ?: return@use
++                if (current.downloadedAt != entry.downloadedAt || current.versionCode != entry.versionCode ||
++                    current.status != DownloadStatus.COMPLETED || hasInstallerOwner(current)) return@use
++                if (PackageUtil.isInstalled(context, current.packageName, current.versionCode)) {
++                    downloadDao.transitionAttempt(current.packageName, current.versionCode, current.downloadedAt,
++                        current.status, DownloadStatus.INSTALLED)
++                } else if (verification.hasCompleteFiles(context, current)) {
++                    downloadDao.transitionAttempt(current.packageName, current.versionCode, current.downloadedAt,
++                        current.status, DownloadStatus.AWAITING_INSTALL)
++                } else {
++                    requeueMissing(current)
++                }
++            }
++        }
++        // INSTALLING rows are not reset from a heuristic absence of local sessions. M06 will
++        // reconcile the actual backend's durable ownership and callback identity.
++    }
++
++    private suspend fun requeueMissing(current: Download): Boolean {
++        if (hasInstallerOwner(current)) return false
++        return coordinator.retryMissing(current)
++    }
++
++    private val checkedPending = java.util.Collections.synchronizedSet(HashSet<String>())
++
++    private suspend fun recoverMissingPending(downloads: List<Download>) = withContext(Dispatchers.IO) {
++        val pendingTags = downloads.filter { it.status == DownloadStatus.AWAITING_INSTALL }.map { attemptTag(it) }.toSet()
++        checkedPending.retainAll(pendingTags)
++        for (entry in downloads.filter { it.status == DownloadStatus.AWAITING_INSTALL }) {
++            val lease = DownloadLease.acquire(context.noBackupFilesDir, entry.packageName) ?: continue
++            lease.use {
++                val current = getDownload(entry.packageName) ?: return@use
++                if (current.versionCode != entry.versionCode || current.downloadedAt != entry.downloadedAt ||
++                    current.status != DownloadStatus.AWAITING_INSTALL || hasInstallerOwner(current)) return@use
++                if (PackageUtil.isInstalled(context, current.packageName, current.versionCode)) {
++                    downloadDao.transitionAttempt(current.packageName, current.versionCode, current.downloadedAt,
++                        current.status, DownloadStatus.INSTALLED)
++                } else if (!verification.hasCompleteFiles(context, current)) {
++                    requeueMissing(current)
++                } else if (attemptTag(current) !in checkedPending) {
++                    try {
++                        verification.verify(context, verification.installSnapshot(context, current))
++                        checkedPending.add(attemptTag(current))
++                    } catch (failure: kotlin.coroutines.cancellation.CancellationException) {
++                        throw failure
++                    } catch (failure: Exception) {
++                        if (!hasInstallerOwner(current)) {
++                            downloadDao.transitionAttempt(current.packageName, current.versionCode, current.downloadedAt,
++                                DownloadStatus.AWAITING_INSTALL, DownloadStatus.FAILED)
++                        }
++                        Log.w(TAG, "Pending download failed integrity verification (${failure.javaClass.simpleName})")
++                    }
++                }
++                // Always verify again before actual manual handoff.
++            }
+         }
+     }
+ 
+@@ -144,12 +214,13 @@ class DownloadHelper @Inject constructor(
+      */
+     private suspend fun finalizeStaleSelfUpdate(downloads: List<Download>) {
+         downloads.firstOrNull {
+-            it.packageName == context.packageName && it.status == DownloadStatus.INSTALLING
++            it.packageName == context.packageName && it.status == DownloadStatus.INSTALLING &&
++                PackageUtil.isInstalled(context, it.packageName, it.versionCode)
+         }?.let {
+             Log.i(TAG, "Finalizing stale self-update install for ${it.packageName}")
+-            downloadDao.updateStatus(it.packageName, DownloadStatus.INSTALLED)
++            downloadDao.transitionAttempt(it.packageName, it.versionCode, it.downloadedAt, it.status, DownloadStatus.INSTALLED)
+             WorkManager.getInstance(context)
+-                .cancelAllWorkByTag("$PACKAGE_NAME:${it.packageName}")
++                .cancelAllWorkByTag(attemptTag(it))
+         }
+     }
+ 
+@@ -169,11 +240,13 @@ class DownloadHelper @Inject constructor(
+             val existing = getDownload(event.packageName) ?: return@onEach
+             when (event) {
+                 is InstallerEvent.Installing -> if (existing.status == DownloadStatus.COMPLETED) {
+-                    downloadDao.updateStatus(event.packageName, DownloadStatus.INSTALLING)
++                    downloadDao.transitionAttempt(existing.packageName, existing.versionCode, existing.downloadedAt, existing.status, DownloadStatus.INSTALLING)
+                 }
+ 
+-                is InstallerEvent.Installed -> if (existing.status != DownloadStatus.INSTALLED) {
+-                    downloadDao.updateStatus(event.packageName, DownloadStatus.INSTALLED)
++                is InstallerEvent.Installed -> if (existing.status in DownloadStatus.installerStates &&
++                    existing.status != DownloadStatus.INSTALLED &&
++                    PackageUtil.isInstalled(context, existing.packageName, existing.versionCode)) {
++                    downloadDao.transitionAttempt(existing.packageName, existing.versionCode, existing.downloadedAt, existing.status, DownloadStatus.INSTALLED)
+                 }
+ 
+                 is InstallerEvent.Failed -> if (
+@@ -182,8 +255,8 @@ class DownloadHelper @Inject constructor(
+                         DownloadStatus.AWAITING_INSTALL
+                     )
+                 ) {
+-                    downloadDao.updateStatus(
+-                        event.packageName,
++                    downloadDao.transitionAttempt(
++                        existing.packageName, existing.versionCode, existing.downloadedAt, existing.status,
+                         if (existing.hasDownloadedFiles(context)) {
+                             DownloadStatus.AWAITING_INSTALL
+                         } else {
+@@ -198,21 +271,79 @@ class DownloadHelper @Inject constructor(
+     }
+ 
+     private fun observeDownloads() {
+-        downloadDao.downloads().onEach { list ->
++        val manager = WorkManager.getInstance(context)
++        val heartbeat = flow {
++            while (true) {
++                emit(Unit)
++                delay(5_000L)
++            }
++        }
++        combine(downloadDao.downloads(), manager.getWorkInfosByTagFlow(DOWNLOAD_WORKER), heartbeat) { list, work, _ ->
++            list to work
++        }.onEach { (list, work) ->
+             try {
+-                // Serialize downloads: only start the next queued item once nothing else is
+-                // actively purchasing/downloading/verifying. Previously this only checked for
+-                // DOWNLOADING, so a worker in PURCHASING/VERIFYING didn't count and a second
+-                // download could start concurrently and clobber the shared notification.
++                // Cancel only obsolete work IDs. Package-wide cancellation could hit a new retry.
++                for (item in work.filterNot { it.state.isFinished }) {
++                    val tags = item.tags.filter { it.startsWith("aurx:") }
++                    if (tags.size != 1 || list.none { attemptTag(it) == tags.single() && it.status in DownloadStatus.processing + DownloadStatus.QUEUED }) {
++                        // Re-read before cancellation: combine may contain a stale row snapshot.
++                        val packageTag = item.tags.singleOrNull { it.startsWith("$PACKAGE_NAME:") }
++                        val current = packageTag?.substringAfter(':')?.let { getDownload(it) }
++                        if (tags.size != 1 || current == null || attemptTag(current) != tags.single() ||
++                            current.status in setOf(DownloadStatus.CANCELLED, DownloadStatus.FAILED, DownloadStatus.UNAVAILABLE)
++                        ) {
++                            manager.cancelWorkById(item.id)
++                        }
++                    }
++                }
++                // Recover processing rows whose exact-generation work disappeared, including legacy jobs.
++                for (download in list.filter { it.status in DownloadStatus.processing }) {
++                    val normalized = coordinator.normalize(download) ?: continue
++                    if (work.none { !it.state.isFinished && attemptTag(normalized) in it.tags }) {
++                        withContext(Dispatchers.IO) {
++                            val lease = DownloadLease.acquire(context.noBackupFilesDir, normalized.packageName)
++                                ?: return@withContext
++                            lease.use {
++                                val actual = manager.getWorkInfosByTagFlow(attemptTag(normalized)).firstOrNull()
++                                    ?: return@withContext
++                                if (actual.none { !it.state.isFinished }) {
++                                    val replacement = if (actual.any { it.state == androidx.work.WorkInfo.State.FAILED }) {
++                                        DownloadStatus.FAILED
++                                    } else {
++                                        DownloadStatus.QUEUED
++                                    }
++                                    downloadDao.transitionAttempt(normalized.packageName, normalized.versionCode,
++                                        normalized.downloadedAt, normalized.status, replacement)
++                                }
++                            }
++                        }
++                    }
++                }
++                recoverStalledInstalls(list)
++                recoverMissingPending(list)
+                 if (list.none { it.status in DownloadStatus.processing }) {
+-                    list.find { it.status == DownloadStatus.QUEUED }
+-                        ?.let { queuedDownload ->
+-                            Log.i(TAG, "Enqueued download worker for ${queuedDownload.packageName}")
+-                            trigger(queuedDownload)
++                    val queued = list.filter { it.status == DownloadStatus.QUEUED }
++                        .minWithOrNull(compareBy<Download> { it.downloadedAt }.thenBy { it.packageName })
++                    if (queued != null) {
++                        val normalized = coordinator.normalize(queued) ?: return@onEach
++                        if (work.none { !it.state.isFinished && attemptTag(normalized) in it.tags }) {
++                            val actual = manager.getWorkInfosByTagFlow(attemptTag(normalized)).firstOrNull()
++                                ?: return@onEach
++                            if (actual.none { !it.state.isFinished }) {
++                                if (actual.any { it.state == androidx.work.WorkInfo.State.FAILED }) {
++                                    downloadDao.transitionAttempt(normalized.packageName, normalized.versionCode,
++                                        normalized.downloadedAt, DownloadStatus.QUEUED, DownloadStatus.FAILED)
++                                } else {
++                                    trigger(normalized)
++                                }
++                            }
+                         }
++                    }
+                 }
++            } catch (exception: kotlin.coroutines.cancellation.CancellationException) {
++                throw exception
+             } catch (exception: Exception) {
+-                Log.e(TAG, "Failed to enqueue download worker", exception)
++                Log.e(TAG, "Failed to reconcile download work", exception)
+             }
+         }.launchIn(AuroraApp.scope)
+     }
+@@ -274,50 +405,80 @@ class DownloadHelper @Inject constructor(
+      */
+     private suspend fun enqueue(download: Download) {
+         val existing = getDownload(download.packageName)
+-        if (existing != null && existing.versionCode == download.versionCode) {
+-            if (existing.canInstall(context)) {
+-                Log.i(TAG, "${download.packageName} already downloaded, installing directly")
+-                runCatching {
+-                    appInstaller.getPreferredInstaller(notifyOnFallback = true).install(existing)
+-                }.onFailure { Log.e(TAG, "Failed to install ${download.packageName}", it) }
+-                return
+-            }
+-            if (existing.isActive) {
+-                Log.i(
+-                    TAG,
+-                    "Skipping enqueue for ${download.packageName}; already ${existing.status}"
+-                )
+-                return
+-            }
++        if (existing != null && existing.versionCode == download.versionCode && existing.canInstall(context)) {
++            installPendingExact(existing.packageName, existing.versionCode, existing.downloadedAt, false)
++            return
+         }
+-        downloadDao.insert(download)
++        // The Room transaction refuses replacement of active or installer-owned generations.
++        // Also inspect backend ownership in case a late event changed the upstream row.
++        if (ownership.owns(download.packageName, existing ?: download)) return
++        if (!coordinator.enqueue(download)) Log.i(TAG, "Download attempt already owned: ${download.packageName}")
+     }
+ 
+-    suspend fun installPending(packageName: String): Boolean {
+-        val existing = getDownload(packageName) ?: return false
+-        if (!existing.canInstall(context)) {
+-            // Auto-delete may have removed the APKs after an earlier install attempt. Nothing
+-            // is installable, so re-download rather than leaving the action doing nothing.
+-            Log.i(TAG, "Files for $packageName are gone, re-queueing download")
+-            retryDownload(packageName)
+-            return false
+-        }
+-        Log.i(TAG, "Re-triggering install for $packageName")
+-        NotificationUtil.clearAppNotification(context, packageName)
+-        return runCatching {
+-            appInstaller.getPreferredInstaller(notifyOnFallback = true).install(existing)
+-            true
+-        }.getOrElse {
+-            Log.e(TAG, "Failed to install $packageName", it)
+-            false
++    suspend fun installPending(packageName: String): Boolean = installPendingExact(packageName, null, null, false)
++
++    suspend fun installPendingSession(packageName: String, versionCode: Long, generation: Long): Boolean =
++        installPendingExact(packageName, versionCode, generation, true)
++
++    private suspend fun installPendingExact(
++        packageName: String, versionCode: Long?, generation: Long?, sessionOnly: Boolean
++    ): Boolean = withContext(Dispatchers.IO) {
++        if (!TransferPolicy.validPackage(packageName)) return@withContext false
++        val lease = DownloadLease.acquire(context.noBackupFilesDir, packageName) ?: return@withContext false
++        lease.use {
++            val existing = getDownload(packageName) ?: return@withContext false
++            if (versionCode != null && (existing.versionCode != versionCode || existing.downloadedAt != generation)) return@withContext false
++            if (existing.status !in setOf(DownloadStatus.COMPLETED, DownloadStatus.AWAITING_INSTALL) ||
++                hasInstallerOwner(existing)) return@withContext false
++            if (!verification.hasCompleteFiles(context, existing)) {
++                requeueMissing(existing)
++                return@withContext false
++            }
++            try {
++                val install = verification.installSnapshot(context, existing)
++                verification.verify(context, install)
++                if (downloadDao.transitionAttempt(packageName, existing.versionCode, existing.downloadedAt,
++                        existing.status, DownloadStatus.INSTALLING) != 1) return@withContext false
++                NotificationUtil.clearAppNotification(context, packageName)
++                val installer = if (sessionOnly) sessionInstaller else appInstaller.getPreferredInstaller(notifyOnFallback = true)
++                installer.install(install)
++                true
++            } catch (exception: kotlin.coroutines.cancellation.CancellationException) {
++                throw exception
++            } catch (exception: Exception) {
++                val current = getDownload(packageName)
++                if (current != null && current.versionCode == existing.versionCode && current.downloadedAt == existing.downloadedAt &&
++                    !hasInstallerOwner(current)) {
++                    val replacement = if (current.status == DownloadStatus.INSTALLING) DownloadStatus.AWAITING_INSTALL else DownloadStatus.FAILED
++                    if (current.status in setOf(DownloadStatus.COMPLETED, DownloadStatus.AWAITING_INSTALL, DownloadStatus.INSTALLING)) {
++                        downloadDao.transitionAttempt(packageName, existing.versionCode, existing.downloadedAt, current.status, replacement)
++                    }
++                }
++                Log.e(TAG, "Failed to verify or install $packageName (${exception.javaClass.simpleName})")
++                false
++            }
+         }
+     }
+ 
+     suspend fun dismissPendingInstall(packageName: String, versionCode: Long) {
+-        Log.i(TAG, "Dismissing pending install for $packageName")
+-        runCatching { appInstaller.getPreferredInstaller().cancelInstall(packageName) }
+-        NotificationUtil.clearAppNotification(context, packageName)
+-        clearDownload(packageName, versionCode)
++        if (!TransferPolicy.validPackage(packageName)) return
++        val existing = getDownload(packageName) ?: return
++        if (existing.versionCode != versionCode || existing.status != DownloadStatus.AWAITING_INSTALL) return
++        withContext(Dispatchers.IO) {
++            val lease = DownloadLease.acquire(context.noBackupFilesDir, packageName) ?: return@withContext
++            lease.use {
++                val current = getDownload(packageName) ?: return@use
++                if (current.downloadedAt != existing.downloadedAt || current.versionCode != versionCode ||
++                    current.status != DownloadStatus.AWAITING_INSTALL || hasInstallerOwner(current)) return@use
++                if (downloadDao.transitionAttempt(packageName, versionCode, current.downloadedAt,
++                        DownloadStatus.AWAITING_INSTALL, DownloadStatus.CANCELLED) == 1) {
++                    if (downloadDao.deleteAttempt(packageName, versionCode, current.downloadedAt) == 1) {
++                        check(cacheCleanup.removeVersion(packageName, versionCode))
++                        NotificationUtil.clearAppNotification(context, packageName)
++                    }
++                }
++            }
++        }
+     }
+ 
+     /**
+@@ -328,24 +489,35 @@ class DownloadHelper @Inject constructor(
+      */
+     suspend fun retryDownload(packageName: String) {
+         val existing = getDownload(packageName) ?: return
+-        if (existing.isActive) {
+-            Log.i(TAG, "Skipping retry for $packageName; already ${existing.status}")
+-            return
++        if (!hasInstallerOwner(existing)) coordinator.retry(existing)
++    }
++
++    suspend fun retryDownload(packageName: String, versionCode: Long, generation: Long) {
++        if (!TransferPolicy.validPackage(packageName) || versionCode <= 0L || generation <= 0L) return
++        val existing = getDownload(packageName) ?: return
++        if (existing.versionCode == versionCode && existing.downloadedAt == generation &&
++            !hasInstallerOwner(existing) && coordinator.retry(existing)
++        ) {
++            NotificationUtil.clearAppNotification(context, packageName)
++        }
++    }
++
++    suspend fun cancelDownload(packageName: String, versionCode: Long, generation: Long) {
++        if (!TransferPolicy.validPackage(packageName) || versionCode <= 0L || generation <= 0L) return
++        val existing = getDownload(packageName) ?: return
++        if (existing.versionCode == versionCode && existing.downloadedAt == generation) cancelExact(existing)
++    }
++
++    private suspend fun cancelExact(download: Download) {
++        if (download.status == DownloadStatus.COMPLETED && hasInstallerOwner(download)) return
++        if (downloadDao.cancelAttempt(download.packageName, download.versionCode, download.downloadedAt) == 1) {
++            WorkManager.getInstance(context).cancelAllWorkByTag(attemptTag(download))
+         }
+-        Log.i(TAG, "Retrying download for $packageName")
+-        downloadDao.updateStatus(packageName, DownloadStatus.QUEUED)
+     }
+ 
+-    /**
+-     * Cancels the download for the given package
+-     * @param packageName Name of the package to cancel download
+-     */
+     suspend fun cancelDownload(packageName: String) {
+-        Log.i(TAG, "Cancelling download for $packageName")
+-        WorkManager.getInstance(context).cancelAllWorkByTag("$PACKAGE_NAME:$packageName")
+-        // Abandon any session already staged for install so we don't leak it.
+-        runCatching { appInstaller.getPreferredInstaller().cancelInstall(packageName) }
+-        downloadDao.updateStatus(packageName, DownloadStatus.CANCELLED)
++        val existing = getDownload(packageName) ?: return
++        cancelExact(existing)
+     }
+ 
+     /**
+@@ -353,29 +525,57 @@ class DownloadHelper @Inject constructor(
+      * @param packageName Name of the package
+      */
+     suspend fun removeDownload(packageName: String) {
+-        downloadDao.delete(packageName)
++        val existing = getDownload(packageName) ?: return
++        if (existing.status in setOf(DownloadStatus.AWAITING_INSTALL, DownloadStatus.INSTALLING)) return
++        cancelExact(existing)
++        withContext(Dispatchers.IO) {
++            awaitPackageLease(packageName).use {
++                val current = getDownload(packageName) ?: return@use
++                if (current.versionCode == existing.versionCode && current.downloadedAt == existing.downloadedAt &&
++                    !hasInstallerOwner(current)) {
++                    downloadDao.deleteAttempt(current.packageName, current.versionCode, current.downloadedAt)
++                }
++            }
++        }
++    }
++
++    private suspend fun awaitPackageLease(packageName: String): DownloadLease {
++        repeat(60) {
++            DownloadLease.acquire(context.noBackupFilesDir, packageName)?.let { return it }
++            delay(250)
++        }
++        throw IllegalStateException("Download is still releasing its cache")
+     }
+ 
+-    /**
+-     * Clears the entry & downloaded files for the given package
+-     * @param packageName Name of the package of the app
+-     * @param versionCode Version of the package
+-     */
+     suspend fun clearDownload(packageName: String, versionCode: Long) {
+-        Log.i(TAG, "Clearing downloads for $packageName ($versionCode)")
+-        downloadDao.delete(packageName)
+-        PathUtil.getAppDownloadDir(context, packageName, versionCode)
+-            .deleteRecursively()
++        val existing = getDownload(packageName) ?: return
++        if (existing.versionCode == versionCode) clearExact(existing)
++    }
++
++    private suspend fun clearExact(existing: Download): Unit = withContext(Dispatchers.IO) {
++        val packageName = existing.packageName
++        val versionCode = existing.versionCode
++        if (!TransferPolicy.validPackage(packageName)) return@withContext
++        if (existing.status in setOf(DownloadStatus.AWAITING_INSTALL, DownloadStatus.INSTALLING)) return@withContext
++        cancelExact(existing)
++        // Wait briefly for a cancelled transfer to release the shared cache. Do not delete
++        // a replacement generation or a file still held by a worker.
++        awaitPackageLease(packageName).use {
++            val current = getDownload(packageName) ?: return@withContext
++            if (current.versionCode != versionCode || current.downloadedAt != existing.downloadedAt || hasInstallerOwner(current)) return@withContext
++            if (downloadDao.deleteAttempt(packageName, versionCode, existing.downloadedAt) == 1) {
++                // A new generation may enqueue, but its worker cannot access the cache until this lease closes.
++                check(cacheCleanup.removeVersion(packageName, versionCode))
++            }
++        }
+     }
+ 
+-    /**
+-     * Clears all the downloads and their downloaded files
+-     */
+     suspend fun clearAllDownloads() {
+-        Log.i(TAG, "Clearing all downloads!")
+-        downloadDao.deleteAll()
+-        PathUtil.getDownloadDirectory(context).deleteRecursively()
+-        PathUtil.getOldDownloadDirectories(context).forEach { it.deleteRecursively() }
++        val entries = downloadDao.downloads().firstOrNull() ?: return
++        entries.forEach { cancelExact(it) }
++        entries.forEach { clearExact(it) }
++        // Also remove orphan versions and obsolete legacy cache, retaining new or installer-owned rows.
++        check(cacheCleanup.sweep(clearAll = true)) { "Some download cache is still owned or inaccessible" }
+     }
+ 
+     /**
+@@ -383,7 +583,7 @@ class DownloadHelper @Inject constructor(
+      */
+     suspend fun clearFinishedDownloads() {
+         downloadDao.downloads().firstOrNull()?.filter { it.isFinished }?.forEach {
+-            clearDownload(it.packageName, it.versionCode)
++            clearExact(it)
+         }
+     }
+ 
+@@ -392,36 +592,15 @@ class DownloadHelper @Inject constructor(
+      * @param updatesOnly Whether to cancel only updates, defaults to false
+      */
+     suspend fun cancelAll(updatesOnly: Boolean = false) {
+-        // Cancel queued/completed downloads first to avoid triggering re-download and to give
+-        // the user immediate feedback for items that already finished downloading. The actual
+-        // OS-level install for COMPLETED entries is wrapped in NonCancellable inside the
+-        // worker and cannot be aborted — if it succeeds, the update row is removed via
+-        // InstallerEvent.Installed; if it fails, the user can re-trigger an update.
+-        val cancellableStatuses = setOf(DownloadStatus.QUEUED, DownloadStatus.COMPLETED)
+-        downloadDao.downloads().firstOrNull()
+-            ?.filter { it.status in cancellableStatuses }
+-            ?.filter { if (updatesOnly) it.isInstalled else true }
+-            ?.forEach {
+-                downloadDao.updateStatus(it.packageName, DownloadStatus.CANCELLED)
+-            }
+-
+-        WorkManager.getInstance(context)
+-            .cancelAllWorkByTag(if (updatesOnly) DOWNLOAD_UPDATE else DOWNLOAD_APP)
+-    }
+-
+-    private suspend fun cancelFailedDownloads(downloadList: List<Download>) {
+-        val workManager = WorkManager.getInstance(context)
+-
+-        downloadList.filter { it.isRunning }.forEach {
+-            workManager.getWorkInfosByTagFlow("$PACKAGE_NAME:${it.packageName}").firstOrNull()
+-                ?.all { workInfo -> workInfo.state.isFinished }
+-                ?.run { downloadDao.updateStatus(it.packageName, DownloadStatus.FAILED) }
+-        }
++        downloadDao.downloads().firstOrNull()?.filter { !updatesOnly || it.isInstalled }
++            ?.forEach { cancelExact(it) }
+     }
+ 
+     private fun trigger(download: Download) {
+         val inputData = Data.Builder()
+             .putString(PACKAGE_NAME, download.packageName)
++            .putLong(VERSION_CODE, download.versionCode)
++            .putLong(ATTEMPT_GENERATION, download.downloadedAt)
+             .build()
+ 
+         // Require connectivity so the worker doesn't spin up (or keep running) without a
+@@ -435,6 +614,7 @@ class DownloadHelper @Inject constructor(
+             .addTag(DOWNLOAD_WORKER)
+             .addTag("$PACKAGE_NAME:${download.packageName}")
+             .addTag("$VERSION_CODE:${download.versionCode}")
++            .addTag(attemptTag(download))
+             .addTag(if (download.isInstalled) DOWNLOAD_UPDATE else DOWNLOAD_APP)
+             .setConstraints(constraints)
+             .setBackoffCriteria(
+@@ -442,14 +622,14 @@ class DownloadHelper @Inject constructor(
+                 WorkRequest.MIN_BACKOFF_MILLIS,
+                 TimeUnit.MILLISECONDS
+             )
+-            .setExpedited(OutOfQuotaPolicy.DROP_WORK_REQUEST)
++            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+             .setInputData(inputData)
+             .build()
+ 
+         // Ensure all app downloads are unique to preserve individual records
+         WorkManager.getInstance(context)
+             .enqueueUniqueWork(
+-                "$DOWNLOAD_WORKER/${download.packageName}/${download.versionCode}",
++                attemptTag(download),
+                 ExistingWorkPolicy.KEEP,
+                 work
+             )
+diff --git a/app/src/main/java/com/aurora/store/data/installer/base/InstallerBase.kt b/app/src/main/java/com/aurora/store/data/installer/base/InstallerBase.kt
+index e7f0f799f9b641ba8ecdf79c44777826ac6a9042..2a19fc9b0c505adfe0ea573163dadc171c9736aa 100644
+--- a/app/src/main/java/com/aurora/store/data/installer/base/InstallerBase.kt
++++ b/app/src/main/java/com/aurora/store/data/installer/base/InstallerBase.kt
+@@ -18,8 +18,6 @@ import com.aurora.store.data.event.InstallerEvent
+ import com.aurora.store.data.room.download.Download
+ import com.aurora.store.util.NotificationUtil
+ import com.aurora.store.util.PathUtil
+-import com.aurora.store.util.Preferences
+-import com.aurora.store.util.Preferences.PREFERENCE_AUTO_DELETE
+ import java.io.File
+ 
+ abstract class InstallerBase(private val context: Context) : IInstaller {
+@@ -79,10 +77,8 @@ abstract class InstallerBase(private val context: Context) : IInstaller {
+     fun onInstallationSuccess() {
+         download?.let {
+             notifyInstallation(context, it.displayName, it.packageName)
+-            if (Preferences.getBoolean(context, PREFERENCE_AUTO_DELETE)) {
+-                PathUtil.getAppDownloadDir(context, it.packageName, it.versionCode)
+-                    .deleteRecursively()
+-            }
++            // Auto-delete is performed by the lease-protected cache sweeper after the
++            // persisted INSTALLED row and actual installed version agree.
+         }
+     }
+ 
+diff --git a/app/src/main/java/com/aurora/store/data/receiver/BaseInstallerStatusReceiver.kt b/app/src/main/java/com/aurora/store/data/receiver/BaseInstallerStatusReceiver.kt
+index 5e99059d48e7889b9c076a22036646bf9f46c269..46130255dc99b4ac534e8385ad311c06fa321da2 100644
+--- a/app/src/main/java/com/aurora/store/data/receiver/BaseInstallerStatusReceiver.kt
++++ b/app/src/main/java/com/aurora/store/data/receiver/BaseInstallerStatusReceiver.kt
+@@ -25,9 +25,6 @@ import com.aurora.store.data.model.DownloadStatus
+ import com.aurora.store.data.room.download.DownloadDao
+ import com.aurora.store.util.NotificationUtil
+ import com.aurora.store.util.PackageUtil
+-import com.aurora.store.util.PathUtil
+-import com.aurora.store.util.Preferences
+-import com.aurora.store.util.Preferences.PREFERENCE_AUTO_DELETE
+ import dagger.hilt.EntryPoint
+ import dagger.hilt.InstallIn
+ import dagger.hilt.android.EntryPointAccessors
+@@ -65,16 +62,14 @@ abstract class BaseInstallerStatusReceiver : BroadcastReceiver() {
+                 AuroraApp.enqueuedInstalls.remove(packageName)
+                 InstallerBase.notifyInstallation(context, displayName, packageName)
+ 
+-                if (Preferences.getBoolean(context, PREFERENCE_AUTO_DELETE)) {
+-                    PathUtil.getAppDownloadDir(context, packageName, versionCode)
+-                        .deleteRecursively()
+-                }
++                // Never delete a cache tree directly from a package/version callback.
++                // The coordinated sweeper checks persisted terminal state and ownership.
+ 
+                 return postStatus(status, packageName, extra, context)
+             }
+ 
+             if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+-                parkAwaitingInstall(context, packageName)
++                parkAwaitingInstall(context, packageName, versionCode)
+                 AuroraApp.events.send(InstallerEvent.PendingUserAction(packageName))
+                 doAppropriatePrompt(context, intent, sessionId)
+             } else {
+@@ -88,7 +83,7 @@ abstract class BaseInstallerStatusReceiver : BroadcastReceiver() {
+         }
+     }
+ 
+-    private fun parkAwaitingInstall(context: Context, packageName: String) {
++    private fun parkAwaitingInstall(context: Context, packageName: String, versionCode: Long) {
+         val downloadDao = EntryPointAccessors
+             .fromApplication(context, InstallerStatusEntryPoint::class.java)
+             .downloadDao()
+@@ -98,8 +93,9 @@ abstract class BaseInstallerStatusReceiver : BroadcastReceiver() {
+                 val existing = downloadDao.getDownload(packageName)
+                 // A stale session can report back while a newer version is mid-download; parking
+                 // the row then would clobber that download and free the serialization slot.
+-                if (existing.status != DownloadStatus.INSTALLED && !existing.isActive) {
+-                    downloadDao.updateStatus(packageName, DownloadStatus.AWAITING_INSTALL)
++                if (existing.versionCode == versionCode && existing.status == DownloadStatus.INSTALLING) {
++                    downloadDao.transitionAttempt(packageName, versionCode, existing.downloadedAt,
++                        DownloadStatus.INSTALLING, DownloadStatus.AWAITING_INSTALL)
+                 }
+             }.onFailure { Log.e(TAG, "Failed to park $packageName", it) }
+         }
+diff --git a/app/src/main/java/com/aurora/store/data/receiver/DownloadCancelReceiver.kt b/app/src/main/java/com/aurora/store/data/receiver/DownloadCancelReceiver.kt
+index 8534f669edc3cd9ef8e7182d04a1981ac6ffbddc..0ab046cba0c639f9c04a4ef038dc13bfaed3d7fd 100644
+--- a/app/src/main/java/com/aurora/store/data/receiver/DownloadCancelReceiver.kt
++++ b/app/src/main/java/com/aurora/store/data/receiver/DownloadCancelReceiver.kt
+@@ -8,8 +8,6 @@ package com.aurora.store.data.receiver
+ import android.content.BroadcastReceiver
+ import android.content.Context
+ import android.content.Intent
+-import android.util.Log
+-import com.aurora.extensions.TAG
+ import com.aurora.store.AuroraApp
+ import com.aurora.store.data.helper.DownloadHelper
+ import dagger.hilt.android.AndroidEntryPoint
+@@ -24,12 +22,20 @@ class DownloadCancelReceiver : BroadcastReceiver() {
+     lateinit var downloadHelper: DownloadHelper
+ 
+     override fun onReceive(context: Context, intent: Intent?) {
+-        val packageName: String = intent?.getStringExtra("PACKAGE_NAME") ?: ""
+-
+-        if (packageName.isNotBlank()) {
+-            Log.d(TAG, "Received cancel download request for $packageName")
+-            AuroraApp.scope.launch(Dispatchers.IO) {
+-                downloadHelper.cancelDownload(packageName)
++        val packageName = intent?.getStringExtra(DownloadHelper.PACKAGE_NAME) ?: return
++        val version = intent.getLongExtra(DownloadHelper.VERSION_CODE, -1L)
++        val generation = intent.getLongExtra(DownloadHelper.ATTEMPT_GENERATION, -1L)
++        if (version <= 0L || generation <= 0L) return
++        val expected = android.net.Uri.Builder().scheme("aurx-download").authority("cancel")
++            .appendPath(packageName).appendPath(version.toString())
++            .appendPath(generation.toString()).build()
++        if (intent.data != expected) return
++        val pending = goAsync()
++        AuroraApp.scope.launch(Dispatchers.IO) {
++            try {
++                downloadHelper.cancelDownload(packageName, version, generation)
++            } finally {
++                pending.finish()
+             }
+         }
+     }
+diff --git a/app/src/main/java/com/aurora/store/data/receiver/DownloadRetryReceiver.kt b/app/src/main/java/com/aurora/store/data/receiver/DownloadRetryReceiver.kt
+index 15a0759c44cd63fc1e569aab842210a91e7911ef..f41938a41c7634bc620cf79296347538a53f50fd 100644
+--- a/app/src/main/java/com/aurora/store/data/receiver/DownloadRetryReceiver.kt
++++ b/app/src/main/java/com/aurora/store/data/receiver/DownloadRetryReceiver.kt
+@@ -8,11 +8,8 @@ package com.aurora.store.data.receiver
+ import android.content.BroadcastReceiver
+ import android.content.Context
+ import android.content.Intent
+-import android.util.Log
+-import com.aurora.extensions.TAG
+ import com.aurora.store.AuroraApp
+ import com.aurora.store.data.helper.DownloadHelper
+-import com.aurora.store.util.NotificationUtil
+ import dagger.hilt.android.AndroidEntryPoint
+ import javax.inject.Inject
+ import kotlinx.coroutines.Dispatchers
+@@ -29,15 +26,20 @@ class DownloadRetryReceiver : BroadcastReceiver() {
+     lateinit var downloadHelper: DownloadHelper
+ 
+     override fun onReceive(context: Context, intent: Intent?) {
+-        val packageName = intent?.getStringExtra(DownloadHelper.PACKAGE_NAME) ?: ""
+-
+-        if (packageName.isNotBlank()) {
+-            Log.d(TAG, "Received retry request for $packageName")
+-            // Clear the failure notification immediately for responsive feedback; the
+-            // download worker re-posts progress once it runs.
+-            NotificationUtil.clearAppNotification(context, packageName)
+-            AuroraApp.scope.launch(Dispatchers.IO) {
+-                downloadHelper.retryDownload(packageName)
++        val packageName = intent?.getStringExtra(DownloadHelper.PACKAGE_NAME) ?: return
++        val version = intent.getLongExtra(DownloadHelper.VERSION_CODE, -1L)
++        val generation = intent.getLongExtra(DownloadHelper.ATTEMPT_GENERATION, -1L)
++        if (version <= 0L || generation <= 0L) return
++        val expected = android.net.Uri.Builder().scheme("aurx-download").authority("retry")
++            .appendPath(packageName).appendPath(version.toString())
++            .appendPath(generation.toString()).build()
++        if (intent.data != expected) return
++        val pending = goAsync()
++        AuroraApp.scope.launch(Dispatchers.IO) {
++            try {
++                downloadHelper.retryDownload(packageName, version, generation)
++            } finally {
++                pending.finish()
+             }
+         }
+     }
+diff --git a/app/src/main/java/com/aurora/store/data/room/download/DownloadDao.kt b/app/src/main/java/com/aurora/store/data/room/download/DownloadDao.kt
+index 477d77b68e3db7963549170d3eba90e1cd5dcb68..28579f4f0c3db13401e9bda29d3c67fd60281a95 100644
+--- a/app/src/main/java/com/aurora/store/data/room/download/DownloadDao.kt
++++ b/app/src/main/java/com/aurora/store/data/room/download/DownloadDao.kt
+@@ -40,6 +40,59 @@ interface DownloadDao {
+     )
+     suspend fun updateProgress(packageName: String, progress: Int, speed: Long, timeRemaining: Long)
+ 
++
++    @Query("SELECT * FROM download WHERE packageName = :packageName")
++    suspend fun findDownload(packageName: String): Download?
++
++    @Query("""
++        UPDATE download SET downloadedAt = :timestamp
++        WHERE packageName = :packageName AND versionCode = :versionCode
++        AND downloadedAt = 0 AND downloadStatus = :expected
++    """)
++    suspend fun normalizeLegacyGeneration(packageName: String, versionCode: Long, expected: DownloadStatus, timestamp: Long): Int
++
++    @Query("""
++        UPDATE download SET downloadStatus = :replacement,
++        progress = CASE WHEN :replacement = 'COMPLETED' THEN 100 ELSE progress END,
++        speed = CASE WHEN :replacement = 'COMPLETED' THEN 0 ELSE speed END,
++        timeRemaining = CASE WHEN :replacement = 'COMPLETED' THEN 0 ELSE timeRemaining END
++        WHERE packageName = :packageName AND versionCode = :versionCode
++        AND downloadedAt = :generation AND downloadStatus = :expected
++    """)
++    suspend fun transitionAttempt(packageName: String, versionCode: Long, generation: Long,
++        expected: DownloadStatus, replacement: DownloadStatus): Int
++
++    @Query("""
++        UPDATE download SET fileList = :files, sharedLibs = :libs
++        WHERE packageName = :packageName AND versionCode = :versionCode AND downloadedAt = :generation
++        AND downloadStatus IN ('QUEUED','PURCHASING','DOWNLOADING','VERIFYING')
++    """)
++    suspend fun updateAttemptFiles(packageName: String, versionCode: Long, generation: Long,
++        files: List<AppFile>, libs: List<SharedLib>): Int
++
++    @Query("""
++        UPDATE download SET progress = :progress, speed = :speed, timeRemaining = :remaining,
++        totalFiles = :total, downloadedFiles = :completed
++        WHERE packageName = :packageName AND versionCode = :versionCode AND downloadedAt = :generation
++        AND downloadStatus IN ('QUEUED','PURCHASING','DOWNLOADING','VERIFYING')
++    """)
++    suspend fun updateAttemptProgress(packageName: String, versionCode: Long, generation: Long,
++        progress: Int, speed: Long, remaining: Long, total: Int, completed: Int): Int
++
++    @Query("""
++        UPDATE download SET downloadStatus = 'CANCELLED'
++        WHERE packageName = :packageName AND versionCode = :versionCode AND downloadedAt = :generation
++        AND downloadStatus IN ('QUEUED','PURCHASING','DOWNLOADING','VERIFYING','COMPLETED')
++    """)
++    suspend fun cancelAttempt(packageName: String, versionCode: Long, generation: Long): Int
++
++    @Query("""
++        DELETE FROM download WHERE packageName = :packageName AND versionCode = :versionCode
++        AND downloadedAt = :generation
++        AND downloadStatus IN ('FAILED','CANCELLED','UNAVAILABLE','COMPLETED','INSTALLED')
++    """)
++    suspend fun deleteAttempt(packageName: String, versionCode: Long, generation: Long): Int
++
+     @Query("SELECT * FROM download")
+     fun downloads(): Flow<List<Download>>
+ 
+diff --git a/app/src/main/java/com/aurora/store/data/work/CacheWorker.kt b/app/src/main/java/com/aurora/store/data/work/CacheWorker.kt
+index 1129210180783b70a72da8b6dc2a61c720aa80bb..5c180d233dd1345831d0a5e5546919053dea6db0 100644
+--- a/app/src/main/java/com/aurora/store/data/work/CacheWorker.kt
++++ b/app/src/main/java/com/aurora/store/data/work/CacheWorker.kt
+@@ -13,25 +13,18 @@ import androidx.work.ExistingPeriodicWorkPolicy.KEEP
+ import androidx.work.PeriodicWorkRequestBuilder
+ import androidx.work.WorkManager
+ import androidx.work.WorkerParameters
+-import com.aurora.store.data.model.DownloadStatus
+-import com.aurora.store.data.room.download.DownloadDao
+-import com.aurora.store.util.PathUtil
++import com.aurora.store.aurx.download.DownloadCacheCleanup
+ import dagger.assisted.Assisted
+ import dagger.assisted.AssistedInject
+-import java.io.File
+-import java.util.Calendar
+ import java.util.concurrent.TimeUnit.HOURS
+ import java.util.concurrent.TimeUnit.MINUTES
+-import kotlin.time.DurationUnit
+-import kotlin.time.toDuration
+-import kotlinx.coroutines.flow.first
+ 
+ /**
+  * A periodic worker to automatically clear the old downloads cache periodically.
+  */
+ @HiltWorker
+ class CacheWorker @AssistedInject constructor(
+-    private val downloadDao: DownloadDao,
++    private val cleanup: DownloadCacheCleanup,
+     @Assisted private val context: Context,
+     @Assisted workerParams: WorkerParameters
+ ) : CoroutineWorker(context, workerParams) {
+@@ -59,67 +52,8 @@ class CacheWorker @AssistedInject constructor(
+         }
+     }
+ 
+-    /**
+-     * Duration to cache files, defaults to 6 hours
+-     */
+-    private val cacheDuration = 6.toDuration(DurationUnit.HOURS)
+-
+     override suspend fun doWork(): Result {
+         Log.i(TAG, "Cleaning cache")
+-
+-        // Files for downloads that are still in-flight or downloaded & awaiting install
+-        // must be protected from the age-based purge, otherwise a download the user hasn't
+-        // installed yet (e.g. they missed the system prompt) would lose its files and have
+-        // to be re-downloaded. Keyed by packageName -> versionCode.
+-        val protectedVersions = runCatching {
+-            downloadDao.downloads().first()
+-                .filter { it.isActive || it.status == DownloadStatus.COMPLETED }
+-                .map { it.packageName to it.versionCode }
+-                .toSet()
+-        }.getOrDefault(emptySet())
+-
+-        PathUtil.getOldDownloadDirectories(context).filter { it.exists() }.forEach { dir ->
+-            // Downloads
+-            Log.i(TAG, "Deleting old unused download directory: $dir")
+-            dir.deleteRecursively()
+-        }
+-
+-        PathUtil.getDownloadDirectory(context).listFiles()?.forEach { download ->
+-            // com.example.app
+-            // Delete if the download directory is empty
+-            if (download.listFiles().isNullOrEmpty()) {
+-                Log.i(TAG, "Removing empty download directory for ${download.name}")
+-                download.deleteRecursively()
+-                return@forEach
+-            }
+-
+-            download.listFiles()!!.forEach { versionCode ->
+-                // 20240325
+-                val isProtected = (download.name to versionCode.name.toLongOrNull()) in
+-                    protectedVersions
+-                if (versionCode.listFiles().isNullOrEmpty()) {
+-                    // Purge empty non-accessible directory
+-                    Log.i(TAG, "Removing empty directory for ${download.name}, ${versionCode.name}")
+-                    versionCode.deleteRecursively()
+-                } else if (isProtected) {
+-                    Log.i(TAG, "Keeping ${download.name} (${versionCode.name}); install pending")
+-                } else {
+-                    versionCode.deleteIfOld()
+-                }
+-            }
+-        }
+-
+-        return Result.success()
+-    }
+-
+-    /**
+-     * Deletes the file if it's older than $[cacheDuration]
+-     */
+-    private fun File.deleteIfOld() {
+-        val elapsedTime = Calendar.getInstance().timeInMillis - this.lastModified()
+-        if (elapsedTime.toDuration(DurationUnit.HOURS) > cacheDuration) {
+-            Log.i(TAG, "Removing $this older than ${cacheDuration.inWholeHours} hours")
+-            this.deleteRecursively()
+-        }
++        return if (cleanup.sweep(clearAll = false)) Result.success() else Result.retry()
+     }
+ }
+diff --git a/app/src/main/java/com/aurora/store/data/work/DownloadWorker.kt b/app/src/main/java/com/aurora/store/data/work/DownloadWorker.kt
+index 6bbb80e90fedcd640fd8a579dce42d155746930b..6e411037fc620df42c4975b14a4d0418a5f92879 100644
+--- a/app/src/main/java/com/aurora/store/data/work/DownloadWorker.kt
++++ b/app/src/main/java/com/aurora/store/data/work/DownloadWorker.kt
+@@ -21,12 +21,10 @@ import androidx.work.WorkInfo.Companion.STOP_REASON_CANCELLED_BY_APP
+ import androidx.work.WorkInfo.Companion.STOP_REASON_USER
+ import androidx.work.WorkerParameters
+ import com.aurora.extensions.TAG
+-import com.aurora.extensions.copyTo
+ import com.aurora.extensions.isOAndAbove
+ import com.aurora.extensions.isPAndAbove
+ import com.aurora.extensions.isQAndAbove
+ import com.aurora.extensions.isSAndAbove
+-import com.aurora.extensions.requiresObbDir
+ import com.aurora.gplayapi.PlayClient
+ import com.aurora.gplayapi.PlayException
+ import com.aurora.gplayapi.android.AndroidLogger
+@@ -37,6 +35,13 @@ import com.aurora.gplayapi.net.HttpEngine
+ import com.aurora.gplayapi.session.PlaySessions
+ import com.aurora.store.AuroraApp
+ import com.aurora.store.R
++import com.aurora.store.aurx.download.DownloadCoordinator
++import com.aurora.store.aurx.download.DownloadInstallerOwnership
++import com.aurora.store.aurx.download.DownloadLease
++import com.aurora.store.aurx.download.DownloadTransport
++import com.aurora.store.aurx.download.DownloadVerification
++import com.aurora.store.aurx.download.TransferPolicy
++import com.aurora.store.aurx.persistence.AttemptRecord
+ import com.aurora.store.data.AccountRepository
+ import com.aurora.store.data.event.InstallerEvent
+ import com.aurora.store.data.helper.DownloadHelper
+@@ -44,7 +49,6 @@ import com.aurora.store.data.installer.AppInstaller
+ import com.aurora.store.data.model.Algorithm
+ import com.aurora.store.data.model.DownloadInfo
+ import com.aurora.store.data.model.DownloadStatus
+-import com.aurora.store.data.model.DownloadStatus.Companion.installerStates
+ import com.aurora.store.data.providers.AuthProvider
+ import com.aurora.store.data.providers.GoogleAccountTokenProvider
+ import com.aurora.store.data.room.download.Download
+@@ -65,7 +69,6 @@ import java.io.FileOutputStream
+ import java.io.IOException
+ import java.net.HttpURLConnection.HTTP_FORBIDDEN
+ import java.net.HttpURLConnection.HTTP_GONE
+-import java.net.HttpURLConnection.HTTP_PARTIAL
+ import java.net.SocketException
+ import java.net.SocketTimeoutException
+ import java.net.UnknownHostException
+@@ -92,6 +95,9 @@ class DownloadWorker @AssistedInject constructor(
+     private val authProvider: AuthProvider,
+     tokenProvider: GoogleAccountTokenProvider,
+     private val downloadDao: DownloadDao,
++    private val coordinator: DownloadCoordinator,
++    private val verification: DownloadVerification,
++    private val ownership: DownloadInstallerOwnership,
+     private val appInstaller: AppInstaller,
+     private val okHttpClient: OkHttpClient,
+     private val httpEngine: HttpEngine,
+@@ -111,6 +117,7 @@ class DownloadWorker @AssistedInject constructor(
+     }
+ 
+     private lateinit var download: Download
++    private lateinit var attempt: AttemptRecord
+     private lateinit var deliveryClient: PlayClient
+ 
+     private val notificationManager = context.getSystemService<NotificationManager>()!!
+@@ -126,9 +133,8 @@ class DownloadWorker @AssistedInject constructor(
+     private var totalProgress = 0
+     private var downloadedBytes = 0L
+ 
+-    // Absolute paths of files already verified during the download pass, so the final
+-    // verification gate doesn't hash large APKs a second time.
+-    private val verifiedFiles = mutableSetOf<String>()
++    private var lastLiveCheckNanos = 0L
++    private var lastProgressNanos = 0L
+ 
+     // The installed copy this run asked Play for patches against, whose base APK hashes
+     // planPatches reuses instead of hashing that file a second time.
+@@ -152,36 +158,89 @@ class DownloadWorker @AssistedInject constructor(
+     inner class InsufficientStorageException :
+         Exception(context.getString(R.string.download_failed_storage))
+ 
+-    override suspend fun doWork(): Result {
++    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
++        val packageName = inputData.getString(DownloadHelper.PACKAGE_NAME)
++            ?: return@withContext Result.success()
++        if (!TransferPolicy.validPackage(packageName)) return@withContext Result.failure()
++        val workerLease = DownloadLease.acquire(context.noBackupFilesDir) ?: return@withContext Result.retry()
++        workerLease.use {
++            val packageLease = DownloadLease.acquire(context.noBackupFilesDir, packageName)
++                ?: return@withContext Result.retry()
++            packageLease.use {
++                try {
++                    runDownload(packageName)
++                } catch (failure: CancellationException) {
++                    throw failure
++                } catch (failure: Exception) {
++                    if (this@DownloadWorker::attempt.isInitialized) onFailure(failure) else Result.failure()
++                }
++            }
++        }
++    }
++
++    private suspend fun runDownload(packageName: String): Result {
+         super.doWork()
+ 
+         // Fetch required data for download
+         try {
+-            download = downloadDao.getDownload(inputData.getString(DownloadHelper.PACKAGE_NAME)!!)
++            download = downloadDao.findDownload(packageName) ?: return Result.success()
++            if (download.versionCode != inputData.getLong(DownloadHelper.VERSION_CODE, -1) ||
++                download.downloadedAt != inputData.getLong(DownloadHelper.ATTEMPT_GENERATION, -1) ||
++                download.status !in DownloadStatus.processing + DownloadStatus.QUEUED
++            ) return Result.success()
++            // A prior backend may still own this package even if its Room row changed.
++            // Never touch cache paths until the observed installer ownership is released.
++            if (ownership.owns(download.packageName, download)) return Result.retry()
++            val bound = coordinator.bind(download)
++            if (bound == null) {
++                downloadDao.transitionAttempt(download.packageName, download.versionCode,
++                    download.downloadedAt, download.status, DownloadStatus.FAILED)
++                return Result.failure()
++            }
++            attempt = bound
+             deliveryClient = playClientFor(download.packageName)
++        } catch (exception: CancellationException) {
++            throw exception
+         } catch (exception: Exception) {
+             return onFailure(exception)
+         }
+ 
+-        // Workers only ever start from a QUEUED row, so anything past it was committed by an
+-        // earlier run that never got to report success — as happens on a self-update, where
+-        // install() kills this process. Re-installing here would just kill the app again.
+-        if (download.status in installerStates) {
+-            Log.i(TAG, "${download.packageName} is already ${download.status}, nothing to do")
+-            return Result.success()
+-        }
++        checkpoint()
+ 
+         // The icon only decorates the progress notification. Fetching it is best-effort: a
+         // failure (unreachable/pinned host, non-HTTP url, undecodable image) must never abort
+         // the download itself.
+         try {
+-            val response = get(download.iconURL).body
+-            val bitmap = BitmapFactory.decodeStream(
+-                withContext(Dispatchers.IO) { response.byteStream() }
+-            )
+-            icon = bitmap?.scale(96, 96)
++            get(download.iconURL).use { response ->
++                if (response.isSuccessful && response.body.contentLength() in 1..262_144L) {
++                    val bytes = response.body.byteStream().use { input ->
++                        val output = java.io.ByteArrayOutputStream()
++                        val buffer = ByteArray(8192)
++                        var remaining = 262_144
++                        while (remaining > 0) {
++                            val count = input.read(buffer, 0, minOf(remaining, buffer.size))
++                            if (count < 0) break
++                            if (count == 0) throw IOException("Invalid icon response")
++                            output.write(buffer, 0, count)
++                            remaining -= count
++                        }
++                        if (input.read() != -1) throw IOException("Icon too large")
++                        output.toByteArray()
++                    }
++                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
++                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
++                    if (bounds.outWidth in 1..4096 && bounds.outHeight in 1..4096) {
++                        val options = BitmapFactory.Options().apply {
++                            inSampleSize = maxOf(1, maxOf(bounds.outWidth, bounds.outHeight) / 96)
++                        }
++                        icon = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)?.scale(96, 96)
++                    }
++                }
++            }
++        } catch (exception: CancellationException) {
++            throw exception
+         } catch (exception: Exception) {
+-            Log.w(TAG, "Failed to fetch icon for ${download.packageName}", exception)
++            Log.w(TAG, "Failed to fetch download icon")
+         }
+ 
+         // Set work/service to foreground on < Android 12.0
+@@ -195,6 +254,8 @@ class DownloadWorker @AssistedInject constructor(
+             download.fileList = download.fileList.ifEmpty {
+                 resolveFiles(download.packageName, download.versionCode, download.offerType)
+             }
++        } catch (exception: CancellationException) {
++            throw exception
+         } catch (exception: Exception) {
+             return onFailure(exception)
+         }
+@@ -202,13 +263,9 @@ class DownloadWorker @AssistedInject constructor(
+         // Bail out if file list is empty after purchase
+         if (download.fileList.isEmpty()) return onFailure(NothingToDownloadException())
+ 
+-        // Create dirs & generate download request for files and shared libs (if any)
+-        PathUtil.getAppDownloadDir(context, download.packageName, download.versionCode).mkdirs()
+-
+-        // Create OBB dir if required
+-        if (download.fileList.requiresObbDir()) {
+-            PathUtil.getObbDownloadDir(download.packageName).mkdirs()
+-        }
++        // Validate names before making directories; the full inventory is checked after resolution.
++        require(TransferPolicy.validPackage(download.packageName) && download.versionCode > 0)
++        require(download.sharedLibs.all { TransferPolicy.validPackage(it.packageName) && it.versionCode > 0 })
+ 
+         val files = mutableListOf<AppFile>()
+ 
+@@ -224,14 +281,6 @@ class DownloadWorker @AssistedInject constructor(
+         if (download.sharedLibs.isNotEmpty()) {
+             try {
+                 download.sharedLibs.forEach {
+-                    // Create shared lib download dir
+-                    PathUtil.getLibDownloadDir(
+-                        context,
+-                        download.packageName,
+-                        download.versionCode,
+-                        it.packageName
+-                    ).mkdirs()
+-
+                     // Resolve the shared lib's own files if its list is empty
+                     it.fileList = it.fileList.ifEmpty {
+                         resolveFiles(it.packageName, it.versionCode, 0)
+@@ -243,6 +292,15 @@ class DownloadWorker @AssistedInject constructor(
+             }
+         }
+         files.addAll(download.fileList)
++        verification.validatePaths(context, download)
++        checkpoint()
++        for (file in files) {
++            val parent = requireNotNull(PathUtil.getLocalFile(context, file, download).parentFile)
++            require(parent.isDirectory || parent.mkdirs())
++        }
++        verification.validatePaths(context, download)
++        checkpoint()
++        verification.pruneStaleApks(context, download)
+ 
+         // Files Play patched against the installed copy are fetched as patches, which progress
+         // counts by the patch's bytes rather than the whole file's.
+@@ -260,11 +318,16 @@ class DownloadWorker @AssistedInject constructor(
+ 
+         // Update data for notification
+         download.totalFiles = files.size
++        download.downloadedFiles = 0
++        download.progress = 0
++        download.speed = 0
++        download.timeRemaining = 0
++        persistProgress()
+         totalBytes = files.sumOf { if (it in patchSources) patchEstimate(it) else it.size }
+ 
+         // Update database with all latest purchases
+-        downloadDao.updateFiles(download.packageName, download.fileList)
+-        downloadDao.updateSharedLibs(download.packageName, download.sharedLibs)
++        checkMutation(downloadDao.updateAttemptFiles(download.packageName, download.versionCode,
++            download.downloadedAt, download.fileList, download.sharedLibs))
+ 
+         // Fail fast (and let the system free its cache) if there isn't room for the download,
+         // instead of dying mid-write with a partial file. Only the not-yet-downloaded bytes
+@@ -287,6 +350,8 @@ class DownloadWorker @AssistedInject constructor(
+                 totalBytes = fullBytes
+                 ensureStorageAvailable(fullBytes - downloadedBytesOnDisk(files))
+             }
++        } catch (exception: CancellationException) {
++            throw exception
+         } catch (exception: Exception) {
+             return onFailure(exception)
+         }
+@@ -294,26 +359,18 @@ class DownloadWorker @AssistedInject constructor(
+         // Download files
+         try {
+             for (file in files) {
+-                if (isStopped) {
+-                    throw DownloadCancelledException()
+-                }
+-
++                checkpoint()
+                 val installed = patchSources[file]
+                 if (installed == null || !downloadPatched(download.packageName, file, installed)) {
+                     downloadFile(download.packageName, file)
+                 }
+                 download.downloadedFiles++
++                persistProgress()
+             }
++        } catch (exception: CancellationException) {
++            throw exception
+         } catch (exception: Exception) {
+-            // Only purge partial files on a genuine user/app cancellation. A stop caused
+-            // by lost connectivity, quota or device-state must keep the partials so the
+-            // retry resumes instead of re-downloading from scratch (this was the source of
+-            // downloads appearing to "restart" on a flaky network).
+-            if (exception is DownloadCancelledException && isCancelledByUser()) {
+-                Log.i(TAG, "Download cancelled by user for ${download.packageName}")
+-                runCatching { files.forEach { deleteFile(it) } }
+-            }
+-
++            // Keep digest-bound partials on stop; stale callbacks may not remove replacement files.
+             return onFailure(exception)
+         }
+ 
+@@ -321,13 +378,14 @@ class DownloadWorker @AssistedInject constructor(
+         // retried with the partials intact rather than treated as a hard failure.
+         if (isStopped) return onFailure(DownloadCancelledException())
+ 
+-        // Verify downloaded files (skipping any already verified during the download pass)
++        // Verify the exact artifact bytes again before reporting completion.
+         try {
++            checkpoint()
++            attempt = coordinator.verifying(attempt) ?: throw DownloadCancelledException()
+             notifyStatus(DownloadStatus.VERIFYING)
+-            files.forEach { file ->
+-                val path = PathUtil.getLocalFile(context, file, download).absolutePath
+-                if (path !in verifiedFiles) require(verifyFile(file))
+-            }
++            // No path-only cache of successful verification is authoritative at completion.
++            verification.verify(context, download)
++            checkpoint()
+             files.filter { it.type == AppFile.Type.BASE }.forEach { file ->
+                 val result = withContext(Dispatchers.IO) {
+                     FrostingVerifier.verify(PathUtil.getLocalFile(context, file, download))
+@@ -335,26 +393,51 @@ class DownloadWorker @AssistedInject constructor(
+                 Log.i(TAG, "Play frosting of ${download.packageName} @ ${file.name}: $result")
+                 require(result != FrostingVerifier.Result.INVALID)
+             }
++        } catch (exception: CancellationException) {
++            throw exception
+         } catch (exception: Exception) {
+-            Log.e(TAG, "Failed to verify ${download.packageName}", exception)
++            Log.e(TAG, "Failed to verify ${download.packageName} (${exception.javaClass.simpleName})")
+             // Drop the corrupt files so the next attempt re-downloads them clean instead
+             // of resuming from a poisoned offset.
+-            runCatching { files.forEach { deleteFile(it) } }
+-            return onFailure(VerificationFailedException())
++            if (coordinator.live(attempt) && !isStopped) {
++                runCatching { files.forEach { deleteFile(it) } }
++            }
++            return onFailure(if (isStopped || !coordinator.live(attempt)) DownloadCancelledException() else VerificationFailedException())
+         }
+ 
+         Log.i(TAG, "Finished downloading & verifying ${download.packageName}")
++        checkpoint()
+         notifyStatus(DownloadStatus.COMPLETED)
+-
++        coordinator.retire(attempt)
+         return onSuccess()
+     }
+ 
++    private suspend fun checkpoint(force: Boolean = true) {
++        if (isStopped) throw DownloadCancelledException()
++        val now = System.nanoTime()
++        if (force || lastLiveCheckNanos == 0L || now - lastLiveCheckNanos >= 500_000_000L) {
++            if (!coordinator.live(attempt)) throw DownloadCancelledException()
++            lastLiveCheckNanos = now
++        }
++    }
++
++    private fun checkMutation(changed: Int) {
++        if (changed != 1) throw DownloadCancelledException()
++    }
++
++    private suspend fun persistProgress() {
++        checkMutation(downloadDao.updateAttemptProgress(download.packageName, download.versionCode,
++            download.downloadedAt, download.progress, download.speed, download.timeRemaining,
++            download.totalFiles, download.downloadedFiles))
++    }
++
+     private suspend fun onSuccess(): Result {
+         return withContext(NonCancellable) {
+             return@withContext try {
+                 // Update the ongoing foreground notification to reflect the install phase,
+                 // so the user sees a clean "Downloading -> Installing" progression instead of
+                 // a stale download bar lingering at 100%.
++                if (isStopped || ownership.owns(download.packageName, download)) return@withContext Result.success()
+                 notifyStatus(DownloadStatus.INSTALLING, isProgress = true)
+                 appInstaller.getPreferredInstaller(notifyOnFallback = true).install(download)
+                 Result.success()
+@@ -376,7 +459,9 @@ class DownloadWorker @AssistedInject constructor(
+         val cancelReasons = listOf(STOP_REASON_USER, STOP_REASON_CANCELLED_BY_APP)
+         if (isSAndAbove && stopReason in cancelReasons) return true
+         return runCatching {
+-            downloadDao.getDownload(download.packageName).status == DownloadStatus.CANCELLED
++            val current = downloadDao.findDownload(download.packageName)
++            current?.versionCode == download.versionCode && current.downloadedAt == download.downloadedAt &&
++                current.status == DownloadStatus.CANCELLED
+         }.getOrDefault(false)
+     }
+ 
+@@ -391,22 +476,31 @@ class DownloadWorker @AssistedInject constructor(
+         is SocketTimeoutException,
+         is UnknownHostException,
+         // Expired URLs were re-purchased by clearing the file list; retrying re-fetches them.
+-        is ExpiredUrlException -> true
++        is ExpiredUrlException,
++        is TransferPolicy.IncompleteResponse,
++        is TransferPolicy.InvalidResponse,
++        is DownloadTransport.Stalled -> true
+ 
+         else -> isRetryable(throwable.cause)
+     }
+ 
+     private suspend fun onFailure(exception: Exception): Result {
+         return withContext(NonCancellable) {
+-            Log.i(TAG, "Job failed: ${download.packageName}", exception)
++            if (!this@DownloadWorker::attempt.isInitialized) return@withContext Result.failure()
++            val current = downloadDao.findDownload(download.packageName) ?: return@withContext Result.success()
++            if (current.versionCode != download.versionCode || current.downloadedAt != download.downloadedAt ||
++                current.status != download.status || current.status == DownloadStatus.CANCELLED ||
++                current.status == DownloadStatus.INSTALLED || current.status == DownloadStatus.AWAITING_INSTALL
++            ) return@withContext Result.success()
++            Log.i(TAG, "Job failed: ${download.packageName} (${exception.javaClass.simpleName})")
+ 
+             val cancelledByUser = isCancelledByUser()
+ 
+             // Retry transient failures (lost connectivity, system-initiated stops) with
+             // backoff, keeping any partial download for resume. The network constraint on
+             // the work request means the retry only runs once connectivity is back.
+-            val isSystemStop = exception is DownloadCancelledException && !cancelledByUser
+-            if (!cancelledByUser &&
++            val isSystemStop = (exception is DownloadCancelledException || exception is DownloadTransport.OwnershipLost) && !cancelledByUser
++            if (!cancelledByUser && coordinator.live(attempt) &&
+                 (isRetryable(exception) || isSystemStop) &&
+                 runAttemptCount < MAX_DOWNLOAD_RETRIES
+             ) {
+@@ -423,7 +517,7 @@ class DownloadWorker @AssistedInject constructor(
+             } else {
+                 when (exception) {
+                     is DownloadCancelledException -> {
+-                        notifyStatus(DownloadStatus.CANCELLED)
++                        notifyStatus(DownloadStatus.FAILED)
+                     }
+ 
+                     else -> {
+@@ -441,8 +535,7 @@ class DownloadWorker @AssistedInject constructor(
+                                 R.string.download_signing_key_rotated
+                             )
+ 
+-                            else -> exception.message?.takeIf { it.isNotBlank() }
+-                                ?: context.getString(R.string.download_failed)
++                            else -> context.getString(R.string.download_failed)
+                         }
+                         notifyStatus(
+                             status = DownloadStatus.FAILED,
+@@ -452,13 +545,14 @@ class DownloadWorker @AssistedInject constructor(
+                             InstallerEvent.Failed(
+                                 packageName = download.packageName,
+                                 error = userMessage,
+-                                extra = exception.stackTraceToString()
++                                extra = exception.javaClass.simpleName
+                             )
+                         )
+                     }
+                 }
+             }
+ 
++            coordinator.retire(attempt)
+             // Remove all notifications
+             notificationManager.cancel(NOTIFICATION_ID)
+ 
+@@ -691,7 +785,8 @@ class DownloadWorker @AssistedInject constructor(
+      */
+     private fun get(url: String, headers: Map<String, String> = emptyMap()): Response {
+         val request = Request(url = url.toHttpUrl(), headers = headers.toHeaders())
+-        return okHttpClient.newCall(request).execute()
++        return okHttpClient.newBuilder().callTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
++            .build().newCall(request).execute()
+     }
+ 
+     /**
+@@ -707,13 +802,19 @@ class DownloadWorker @AssistedInject constructor(
+ 
+             // If file exists and has integrity intact, no need to download again
+             if (file.exists() && verifyFile(gFile)) {
++                checkpoint()
++                File(file.absolutePath + ".tmp").delete()
++                File(file.absolutePath + ".tmp.identity").delete()
+                 Log.i(TAG, "$file is already downloaded!")
+                 downloadedBytes += file.length()
+-                verifiedFiles.add(file.absolutePath)
+                 return@withContext true
+             }
+ 
+-            transfer(gFile.url, file, gFile.size)
++            val expectedHash = if (gFile.sha256.isNotBlank()) gFile.sha256 else gFile.sha1
++            require(expectedHash.matches(Regex("[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")))
++            transfer(gFile.url, file, gFile.size, identity = "$expectedHash:${gFile.size}") { candidate ->
++                verifyFile(gFile, candidate)
++            }
+             return@withContext true
+         }
+     }
+@@ -736,9 +837,11 @@ class DownloadWorker @AssistedInject constructor(
+         var accounted = patchEstimate(gFile)
+ 
+         if (file.exists() && verifyFile(gFile)) {
++            checkpoint()
++            File(file.absolutePath + ".tmp").delete()
++            File(file.absolutePath + ".tmp.identity").delete()
+             Log.i(TAG, "$file is already downloaded!")
+             downloadedBytes += accounted
+-            verifiedFiles.add(file.absolutePath)
+             return true
+         }
+ 
+@@ -748,16 +851,14 @@ class DownloadWorker @AssistedInject constructor(
+         Log.i(TAG, "Downloading $packageName @ ${gFile.name} as a patch")
+ 
+         try {
+-            if (patchFile.exists() && (patch.maxSize <= 0 || patchFile.length() <= patch.maxSize)) {
+-                downloadedBytes += patchFile.length()
+-                totalBytes += patchFile.length() - accounted
+-                accounted = patchFile.length()
+-            } else {
+-                transfer(patch.url, patchFile, accounted, patch.maxSize) { length ->
+-                    totalBytes += length - accounted
+-                    accounted = length
+-                }
+-            }
++            require(patch.maxSize in 1..TransferPolicy.MAX_BYTES)
++            // No authenticated digest is available for the patch bytes themselves. Do not
++            // reuse a completed patch from another execution or delivery resolution.
++            if (patchFile.exists() && !patchFile.delete()) throw IOException("Cannot reset patch")
++            transfer(patch.url, patchFile, accounted, patch.maxSize, onLength = { length ->
++                totalBytes += length - accounted
++                accounted = length
++            }) { true }
+ 
+             withContext(Dispatchers.IO) {
+                 BsPatch.applyFile(installed, patchFile, patchedFile, gFile.size) {
+@@ -766,8 +867,8 @@ class DownloadWorker @AssistedInject constructor(
+             }
+ 
+             if (!verifyFile(gFile, patchedFile)) throw PatchVerificationException()
++            checkpoint()
+             if (!patchedFile.renameTo(file)) throw IOException("Failed to rename $patchedFile")
+-            verifiedFiles.add(file.absolutePath)
+             patchFile.delete()
+             File(file.absolutePath + ".tmp").delete()
+             Log.i(TAG, "Patch applied & verified for $packageName @ ${gFile.name}")
+@@ -777,9 +878,11 @@ class DownloadWorker @AssistedInject constructor(
+             when (exception) {
+                 is NoNetworkException,
+                 is ExpiredUrlException,
+-                is DownloadCancelledException -> throw exception
++                is DownloadCancelledException,
++                is DownloadTransport.Stalled,
++                is DownloadTransport.OwnershipLost -> throw exception
+ 
+-                is CancellationException -> throw DownloadCancelledException()
++                is CancellationException -> throw exception
+ 
+                 else -> {}
+             }
+@@ -814,90 +917,101 @@ class DownloadWorker @AssistedInject constructor(
+         file: File,
+         expectedSize: Long,
+         maxSize: Long = 0L,
+-        onLength: (Long) -> Unit = {}
+-    ) {
+-        withContext(Dispatchers.IO) {
+-            try {
+-                // Download as a temporary file to avoid installing corrupted files
+-                val tmpFile = File(file.absolutePath + ".tmp")
+-                val existingBytes = if (tmpFile.exists()) tmpFile.length() else 0L
+-
+-                val headers = mutableMapOf<String, String>()
+-                if (existingBytes > 0) {
+-                    Log.i(TAG, "$tmpFile has an unfinished download, requesting resume!")
+-                    headers["Range"] = "bytes=$existingBytes-"
++        identity: String? = null,
++        onLength: (Long) -> Unit = {},
++        verify: suspend (File) -> Boolean
++    ) = withContext(Dispatchers.IO) {
++        val tmp = File(file.absolutePath + ".tmp")
++        val marker = File(tmp.absolutePath + ".identity")
++        val maximum = if (maxSize > 0) minOf(maxSize, TransferPolicy.MAX_BYTES) else expectedSize
++        require(maximum in 1..TransferPolicy.MAX_BYTES)
++        fun clearPartial() {
++            if (tmp.exists() && !tmp.delete()) throw IOException("Cannot reset partial")
++            if (marker.exists() && !marker.delete()) throw IOException("Cannot reset partial identity")
++        }
++        try {
++            checkpoint()
++            require(tmp.canonicalFile == File(tmp.parentFile!!.canonicalFile, tmp.name))
++            require(marker.canonicalFile == File(marker.parentFile!!.canonicalFile, marker.name))
++            // Full payloads can resume only against the same expected digest and byte count.
++            // Patches lack a content digest: restart their transfer, then verify the rebuilt APK.
++            val matching = identity != null && marker.isFile && marker.length() <= 256 &&
++                marker.readText() == identity && tmp.isFile
++            if (matching && tmp.length() == expectedSize && verify(tmp)) {
++                checkpoint()
++                if (!tmp.renameTo(file)) throw IOException("Cannot promote verified partial")
++                marker.delete()
++                downloadedBytes += expectedSize
++                return@withContext
++            }
++            if (!matching || tmp.length() !in 1 until maximum) clearPartial()
++            if (identity != null && !marker.exists()) {
++                FileOutputStream(marker).use { stream ->
++                    stream.write(identity.toByteArray(Charsets.UTF_8))
++                    stream.fd.sync()
+                 }
+-
+-                val response = get(url, headers)
++            }
++            val offset = if (tmp.isFile) tmp.length() else 0L
++            val headers = mutableMapOf("Accept-Encoding" to "identity")
++            if (offset > 0) headers["Range"] = "bytes=$offset-"
++            val request = Request(url = url.toHttpUrl(), headers = headers.toHeaders())
++            val plan = DownloadTransport.execute(okHttpClient, request, { !isStopped && coordinator.live(attempt) }) { response, received ->
+                 if (!response.isSuccessful) {
+                     val code = response.code
+-                    response.close()
+-                    // Play download URLs are short-lived; a 403/410 means ours expired while
+-                    // the download sat queued. Drop the stale file lists so the retry
+-                    // re-purchases fresh URLs instead of hammering the dead one.
+                     if (code == HTTP_FORBIDDEN || code == HTTP_GONE) {
+-                        Log.w(TAG, "Download URL for ${download.packageName} expired (code=$code)")
+-                        downloadDao.updateFiles(download.packageName, emptyList())
+-                        downloadDao.updateSharedLibs(
+-                            download.packageName,
+-                            download.sharedLibs.map { it.copy(fileList = emptyList()) }
+-                        )
++                        checkpoint()
++                        checkMutation(downloadDao.updateAttemptFiles(download.packageName, download.versionCode,
++                            download.downloadedAt, emptyList(), download.sharedLibs.map { it.copy(fileList = emptyList()) }))
+                         throw ExpiredUrlException()
+                     }
++                    if (code == 416 && offset > 0) throw TransferPolicy.InvalidResponse()
++                    if (code == 408 || code == 429 || code in 500..599) throw NoNetworkException()
+                     throw DownloadFailedException()
+                 }
+-
+-                // Only resume when the server actually honored the Range request (206). If
+-                // it replied 200 with the full body we must overwrite from the start,
+-                // otherwise the full payload would be appended onto the existing partial and
+-                // silently corrupt the file.
+-                val resuming = existingBytes > 0 && response.code == HTTP_PARTIAL
+-                if (resuming) {
+-                    downloadedBytes += existingBytes
+-                } else if (existingBytes > 0) {
+-                    Log.w(
+-                        TAG,
+-                        "Server ignored Range for $tmpFile (code=${response.code}), restarting"
+-                    )
+-                }
+-
+-                var written = if (resuming) existingBytes else 0L
+-                val contentLength = response.body.contentLength()
+-                if (contentLength >= 0) onLength(written + contentLength)
+-
++                val range = TransferPolicy.singleHeader(response.headers.values("Content-Range"))
++                val encoding = TransferPolicy.singleHeader(response.headers.values("Content-Encoding"))
++                val length = TransferPolicy.singleHeader(response.headers.values("Content-Length"))
++                if (length != null && (length.toLongOrNull() != response.body.contentLength() ||
++                        response.header("Transfer-Encoding") != null)
++                ) throw TransferPolicy.InvalidResponse()
++                val plan = TransferPolicy.plan(offset, response.code, range,
++                    response.body.contentLength(), encoding,
++                    if (maxSize > 0) null else expectedSize, maximum)
++                received.expect(plan.total - plan.offset)
++                downloadedBytes += plan.offset
++                onLength(plan.total)
++                var last = System.nanoTime()
+                 response.body.byteStream().use { input ->
+-                    FileOutputStream(tmpFile, resuming).use {
+-                        input.copyTo(it, expectedSize.coerceAtLeast(1L)).collect { info ->
+-                            // Abort promptly mid-file when stopped, instead of only checking
+-                            // between files (a single split can be hundreds of MB).
+-                            if (isStopped) throw CancellationException("Download stopped")
+-                            written += info.bytesCopied
+-                            if (maxSize > 0 && written > maxSize) {
+-                                throw PatchTooLargeException()
+-                            }
+-                            onProgress(info)
++                    FileOutputStream(tmp, plan.offset > 0).use { output ->
++                        TransferPolicy.copy(input, output, plan, { checkpoint(force = false) }) { bytes ->
++                            received.received(bytes)
++                            val now = System.nanoTime()
++                            val nanos = (now - last).coerceAtLeast(1)
++                            last = now
++                            onProgress(DownloadInfo(bytesCopied = bytes,
++                                speed = (bytes * 1_000_000_000L / nanos).coerceAtLeast(1)))
+                         }
++                        output.fd.sync()
+                     }
+                 }
+-
+-                if (!tmpFile.renameTo(file)) {
+-                    throw Exception("Failed to remove .tmp extension from $tmpFile")
+-                }
+-            } catch (exception: Exception) {
+-                when (exception) {
+-                    is SocketException,
+-                    is SocketTimeoutException,
+-                    is UnknownHostException -> {
+-                        throw NoNetworkException()
+-                    }
+-
+-                    is CancellationException -> {
+-                        throw DownloadCancelledException()
+-                    }
+-
+-                    else -> throw exception
+-                }
++                plan
+             }
++            checkpoint()
++            if (tmp.length() != plan.total || !verify(tmp)) throw TransferPolicy.InvalidResponse()
++            checkpoint()
++            if (!tmp.renameTo(file)) throw IOException("Cannot promote verified transfer")
++            marker.delete()
++        } catch (failure: TransferPolicy.InvalidResponse) {
++            clearPartial()
++            throw failure
++        } catch (failure: SocketException) {
++            throw NoNetworkException()
++        } catch (failure: SocketTimeoutException) {
++            throw NoNetworkException()
++        } catch (failure: UnknownHostException) {
++            throw NoNetworkException()
++        } catch (failure: CancellationException) {
++            throw failure
+         }
+     }
+ 
+@@ -909,8 +1023,8 @@ class DownloadWorker @AssistedInject constructor(
+         if (!isStopped && !download.isFinished) {
+             downloadedBytes += downloadInfo.bytesCopied
+ 
+-            val progress = ((downloadedBytes * 100L) / totalBytes).toInt()
+-            val bytesRemaining = totalBytes - downloadedBytes
++            val progress = ((downloadedBytes.coerceAtLeast(0) * 100L) / totalBytes.coerceAtLeast(1)).coerceIn(0, 99).toInt()
++            val bytesRemaining = (totalBytes - downloadedBytes).coerceAtLeast(0)
+             val speed = if (downloadInfo.speed == 0L) 1L else downloadInfo.speed
+ 
+             // Consider a 10% change in speed
+@@ -924,19 +1038,18 @@ class DownloadWorker @AssistedInject constructor(
+ 
+             // Individual file progress can be negligible in contrast to total progress
+             // Only notify the UI if progress/speed change considerably to avoid being rate-limited by Android
+-            if ((progress - totalProgress) >= 5 || speedChanged) {
++            val now = System.nanoTime()
++            if ((lastProgressNanos == 0L || now - lastProgressNanos >= 500_000_000L) &&
++                ((progress - totalProgress) >= 5 || speedChanged)
++            ) {
++                lastProgressNanos = now
+                 download.apply {
+                     this.progress = progress
+                     this.speed = speed
+                     this.timeRemaining = (bytesRemaining / speed) * 1000
+                 }
+ 
+-                downloadDao.updateProgress(
+-                    download.packageName,
+-                    download.progress,
+-                    download.speed,
+-                    download.timeRemaining
+-                )
++                persistProgress()
+ 
+                 notifyStatus(DownloadStatus.DOWNLOADING, true)
+                 totalProgress = progress
+@@ -968,8 +1081,9 @@ class DownloadWorker @AssistedInject constructor(
+         message: String? = null
+     ) {
+         // Update status in database
++        checkMutation(downloadDao.transitionAttempt(download.packageName, download.versionCode,
++            download.downloadedAt, download.status, status))
+         download.status = status
+-        downloadDao.updateStatus(download.packageName, status)
+ 
+         when (status) {
+             // Internal phases the user doesn't need a separate notification for: the ongoing
+@@ -986,7 +1100,6 @@ class DownloadWorker @AssistedInject constructor(
+             DownloadStatus.COMPLETED -> {
+                 // Mark progress as 100 manually to avoid race conditions
+                 download.progress = 100
+-                downloadDao.updateProgress(download.packageName, 100, 0, 0)
+ 
+                 // Silently-installable apps install automatically and get a single
+                 // "installed" notification afterwards, so a separate "download complete"
+@@ -1047,7 +1160,7 @@ class DownloadWorker @AssistedInject constructor(
+             Log.w(TAG, "No SHA-256 for ${gFile.name}, falling back to SHA-1")
+         }
+ 
+-        if (expectedSha.isBlank()) return false
++        if (expectedSha.isBlank() || !file.isFile || file.length() != gFile.size) return false
+ 
+         return withContext(Dispatchers.IO) {
+             try {
+@@ -1058,12 +1171,16 @@ class DownloadWorker @AssistedInject constructor(
+                         while (dis.read(buffer) !=
+                             -1
+                         ) {
+-                            /* Just read, digest updates automatically */
++                            checkpoint(force = false)
+                         }
+                     }
+                 }
+ 
+-                messageDigest.digest().toHexString() == expectedSha
++                messageDigest.digest().toHexString().equals(expectedSha, ignoreCase = true)
++            } catch (e: CancellationException) {
++                throw e
++            } catch (e: DownloadCancelledException) {
++                throw e
+             } catch (e: Exception) {
+                 Log.e(TAG, "Failed to verify $file", e)
+                 false
+@@ -1084,12 +1201,13 @@ class DownloadWorker @AssistedInject constructor(
+             Log.i(TAG, "Deleted Temp: $tmpFile")
+         }
+ 
++        File(tmpFile.absolutePath + ".identity").delete()
+         deletePatchFiles(apkFile)
+     }
+ 
+     /** Removes the patch, its partial download and any half-applied output kept beside [file]. */
+     private fun deletePatchFiles(file: File) {
+-        listOf(".patch", ".patch.tmp", ".patched").forEach { suffix ->
++        listOf(".patch", ".patch.tmp", ".patch.tmp.identity", ".patched").forEach { suffix ->
+             val patchFile = File(file.absolutePath + suffix)
+             if (patchFile.exists()) {
+                 patchFile.delete()
+@@ -1105,13 +1223,9 @@ class DownloadWorker @AssistedInject constructor(
+     private fun downloadedBytesOnDisk(files: List<AppFile>): Long = files.sumOf { gFile ->
+         val file = PathUtil.getLocalFile(context, gFile, download)
+         val tmpFile = File(file.absolutePath + ".tmp")
+-        val patchFile = File(file.absolutePath + ".patch")
+-        val patchTmpFile = File(file.absolutePath + ".patch.tmp")
+         when {
+             file.exists() -> file.length()
+             tmpFile.exists() -> tmpFile.length()
+-            patchFile.exists() -> patchFile.length()
+-            patchTmpFile.exists() -> patchTmpFile.length()
+             else -> 0L
+         }
+     }
+diff --git a/app/src/main/java/com/aurora/store/util/NotificationUtil.kt b/app/src/main/java/com/aurora/store/util/NotificationUtil.kt
+index f149ed37b9b9fab3bd4b68bc1d195893cd5c2d0a..31dc223d2f8eca6155489ed5a6df121ccee8aa42 100644
+--- a/app/src/main/java/com/aurora/store/util/NotificationUtil.kt
++++ b/app/src/main/java/com/aurora/store/util/NotificationUtil.kt
+@@ -179,6 +179,11 @@ object NotificationUtil {
+ 
+         val cancelIntent = Intent(context, DownloadCancelReceiver::class.java).apply {
+             putExtra(DownloadHelper.PACKAGE_NAME, download.packageName)
++            putExtra(DownloadHelper.VERSION_CODE, download.versionCode)
++            putExtra(DownloadHelper.ATTEMPT_GENERATION, download.downloadedAt)
++            data = Uri.Builder().scheme("aurx-download").authority("cancel")
++                .appendPath(download.packageName).appendPath(download.versionCode.toString())
++                .appendPath(download.downloadedAt.toString()).build()
+         }
+ 
+         val pendingCancelIntent = PendingIntentCompat.getBroadcast(
+@@ -204,7 +209,7 @@ object NotificationUtil {
+                 builder.setCategory(Notification.CATEGORY_ERROR)
+                 builder.setGroup(GROUP_FAILED)
+                 builder.setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
+-                builder.addAction(getRetryAction(context, download.packageName))
++                builder.addAction(getRetryAction(context, download))
+             }
+ 
+             DownloadStatus.COMPLETED -> {
+@@ -302,7 +307,6 @@ object NotificationUtil {
+         .setCategory(Notification.CATEGORY_ERROR)
+         .setGroup(GROUP_FAILED)
+         .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
+-        .addAction(getRetryAction(context, packageName))
+         .build()
+ 
+     /**
+@@ -383,13 +387,18 @@ object NotificationUtil {
+         refreshGroupSummaries(context)
+     }
+ 
+-    private fun getRetryAction(context: Context, packageName: String): NotificationCompat.Action {
++    private fun getRetryAction(context: Context, download: AuroraDownload): NotificationCompat.Action {
+         val intent = Intent(context, DownloadRetryReceiver::class.java).apply {
+-            putExtra(DownloadHelper.PACKAGE_NAME, packageName)
++            putExtra(DownloadHelper.PACKAGE_NAME, download.packageName)
++            putExtra(DownloadHelper.VERSION_CODE, download.versionCode)
++            putExtra(DownloadHelper.ATTEMPT_GENERATION, download.downloadedAt)
++            data = Uri.Builder().scheme("aurx-download").authority("retry")
++                .appendPath(download.packageName).appendPath(download.versionCode.toString())
++                .appendPath(download.downloadedAt.toString()).build()
+         }
+         val pendingIntent = PendingIntentCompat.getBroadcast(
+             context,
+-            packageName.hashCode().absoluteValue,
++            download.packageName.hashCode().absoluteValue,
+             intent,
+             PendingIntent.FLAG_UPDATE_CURRENT,
+             false
+@@ -682,7 +691,12 @@ object NotificationUtil {
+ 
+     private fun getInstallIntent(context: Context, download: Download): PendingIntent? {
+         val intent = Intent(context, InstallActivity::class.java).apply {
+-            putExtra(Constants.PARCEL_DOWNLOAD, download)
++            putExtra(DownloadHelper.PACKAGE_NAME, download.packageName)
++            putExtra(DownloadHelper.VERSION_CODE, download.versionCode)
++            putExtra(DownloadHelper.ATTEMPT_GENERATION, download.downloadedAt)
++            data = Uri.Builder().scheme("aurx-download").authority("install")
++                .appendPath(download.packageName).appendPath(download.versionCode.toString())
++                .appendPath(download.downloadedAt.toString()).build()
+         }
+         return PendingIntentCompat.getActivity(
+             context,
