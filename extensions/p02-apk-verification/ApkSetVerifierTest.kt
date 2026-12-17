@@ -38,17 +38,24 @@ class ApkSetVerifierTest {
     }
 
     private fun fixture(name: String): File = File(directory, "$name.apk").also { file ->
-        InstrumentationRegistry.getInstrumentation().context.assets.open("aurx-verification/$name.apk").use { source ->
+        InstrumentationRegistry.getInstrumentation().context.assets.open(
+            "aurx-verification/$name.apk"
+        ).use { source ->
             file.outputStream().use { source.copyTo(it) }
         }
     }
 
-    private fun request(vararg files: File) = ApkSetVerifier.Request(pkg, 7,
-        files.map { ApkSetVerifier.Input(it, it.length()) })
+    private fun request(vararg files: File) = ApkSetVerifier.Request(
+        pkg,
+        7,
+        files.map { ApkSetVerifier.Input(it, it.length()) }
+    )
 
     private fun rejects(request: ApkSetVerifier.Request, reason: ApkSetVerifier.Failure) {
         val error = runCatching { verifier.verify(request).close() }.exceptionOrNull()
-        check(error is ApkSetVerifier.Rejected && error.reason == reason) { "Expected $reason, got $error" }
+        check(error is ApkSetVerifier.Rejected && error.reason == reason) {
+            "Expected $reason, got $error"
+        }
     }
 
     @Test
@@ -64,7 +71,10 @@ class ApkSetVerifierTest {
         verifier.verify(request).use { proof ->
             check(proof.packageName == pkg && proof.versionCode == 7L)
             check(proof.artifacts.map { it.split } == listOf(null, "config.en"))
-            check(proof.signerSha256 == portable && proof.expectedInventoryMatched && !proof.expectedSignerMatched)
+            check(
+                proof.signerSha256 == portable && proof.expectedInventoryMatched &&
+                    !proof.expectedSignerMatched
+            )
             base.writeBytes(byteArrayOf(0)) // original path is no longer proof authority
             val output = ByteArrayOutputStream()
             proof.writeVerified(null, output)
@@ -76,28 +86,51 @@ class ApkSetVerifierTest {
     @Test
     fun exactVersionAndSignerMismatch() {
         val base = fixture("fixture-base")
-        rejects(request(base, fixture("fixture-wrong-version")), ApkSetVerifier.Failure.INCONSISTENT_SET)
+        rejects(
+            request(base, fixture("fixture-wrong-version")),
+            ApkSetVerifier.Failure.INCONSISTENT_SET
+        )
         rejects(request(base, fixture("fixture-foreign")), ApkSetVerifier.Failure.INCONSISTENT_SET)
         rejects(request(base).copy(versionCode = 8), ApkSetVerifier.Failure.INCONSISTENT_SET)
-        rejects(request(base).copy(packageName = "org.other.fixture"), ApkSetVerifier.Failure.INCONSISTENT_SET)
-        rejects(request(base).copy(expectedSigners = setOf("0".repeat(64))), ApkSetVerifier.Failure.INCONSISTENT_SET)
+        rejects(
+            request(base).copy(packageName = "org.other.fixture"),
+            ApkSetVerifier.Failure.INCONSISTENT_SET
+        )
+        rejects(
+            request(base).copy(expectedSigners = setOf("0".repeat(64))),
+            ApkSetVerifier.Failure.INCONSISTENT_SET
+        )
     }
 
     @Test
     fun unsignedMissingBaseAndDuplicate() {
         val base = fixture("fixture-base")
         val split = fixture("fixture-config")
-        rejects(request(base, fixture("fixture-unsigned")), ApkSetVerifier.Failure.SIGNATURE_REJECTED)
+        rejects(
+            request(base, fixture("fixture-unsigned")),
+            ApkSetVerifier.Failure.SIGNATURE_REJECTED
+        )
         rejects(request(split), ApkSetVerifier.Failure.INCONSISTENT_SET)
         rejects(request(base, base), ApkSetVerifier.Failure.SOURCE_CHANGED)
-        rejects(request(base, split).copy(expectedSplits = setOf("", "config.fr")), ApkSetVerifier.Failure.INCONSISTENT_SET)
+        rejects(
+            request(base, split).copy(expectedSplits = setOf("", "config.fr")),
+            ApkSetVerifier.Failure.INCONSISTENT_SET
+        )
     }
 
     @Test
     fun expectedBytesHashAndSymlinkRefused() {
         val base = fixture("fixture-base")
-        rejects(request(base).copy(inputs = listOf(ApkSetVerifier.Input(base, base.length() + 1))), ApkSetVerifier.Failure.SOURCE_CHANGED)
-        rejects(request(base).copy(inputs = listOf(ApkSetVerifier.Input(base, base.length(), "0".repeat(64)))), ApkSetVerifier.Failure.SOURCE_CHANGED)
+        rejects(
+            request(base).copy(inputs = listOf(ApkSetVerifier.Input(base, base.length() + 1))),
+            ApkSetVerifier.Failure.SOURCE_CHANGED
+        )
+        rejects(
+            request(base).copy(
+                inputs = listOf(ApkSetVerifier.Input(base, base.length(), "0".repeat(64)))
+            ),
+            ApkSetVerifier.Failure.SOURCE_CHANGED
+        )
         val alias = File(directory, "alias.apk")
         Os.symlink(base.absolutePath, alias.absolutePath)
         rejects(request(alias), ApkSetVerifier.Failure.SOURCE_CHANGED)
@@ -108,8 +141,12 @@ class ApkSetVerifierTest {
         val file = File(context.applicationInfo.sourceDir)
         val version = context.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
         check(version != null)
-        val request = ApkSetVerifier.Request(context.packageName, ApkSetVerifier.archiveVersion(version),
-            listOf(ApkSetVerifier.Input(file, file.length())))
+        val request =
+            ApkSetVerifier.Request(
+                context.packageName,
+                ApkSetVerifier.archiveVersion(version),
+                listOf(ApkSetVerifier.Input(file, file.length()))
+            )
         val signers = verifier.verify(request).use { it.signerSha256 }
         verifier.verify(request.copy(expectedSigners = signers)).use { proof ->
             check(proof.expectedSignerMatched)
@@ -132,8 +169,12 @@ class ApkSetVerifierTest {
                 file.seek(0)
                 file.write(original xor 1)
             }
-            val failure = runCatching { proof.writeVerified(null, ByteArrayOutputStream()) }.exceptionOrNull()
-            check(failure is ApkSetVerifier.Rejected && failure.reason == ApkSetVerifier.Failure.SOURCE_CHANGED)
+            val failure =
+                runCatching { proof.writeVerified(null, ByteArrayOutputStream()) }.exceptionOrNull()
+            check(
+                failure is ApkSetVerifier.Rejected &&
+                    failure.reason == ApkSetVerifier.Failure.SOURCE_CHANGED
+            )
         } finally {
             proof.close()
         }
@@ -158,7 +199,9 @@ class ApkSetVerifierTest {
                         output.putNextEntry(java.util.zip.ZipEntry(entry.name))
                         if (!entry.isDirectory) {
                             val bytes = input.getInputStream(entry).use { it.readBytes() }
-                            if (!entry.name.startsWith("META-INF/") && entry.name != "AndroidManifest.xml") {
+                            if (!entry.name.startsWith("META-INF/") &&
+                                entry.name != "AndroidManifest.xml"
+                            ) {
                                 check(bytes.isNotEmpty())
                                 bytes[0] = (bytes[0].toInt() xor 1).toByte()
                             }
@@ -180,7 +223,8 @@ class ApkSetVerifierTest {
             val end = (size - 22 downTo 0).first { i ->
                 tail[i] == 0x50.toByte() && tail[i + 1] == 0x4b.toByte() &&
                     tail[i + 2] == 5.toByte() && tail[i + 3] == 6.toByte() &&
-                    ((tail[i + 20].toInt() and 255) or ((tail[i + 21].toInt() and 255) shl 8)) == size - i - 22
+                    ((tail[i + 20].toInt() and 255) or ((tail[i + 21].toInt() and 255) shl 8)) ==
+                    size - i - 22
             }
             val offset = (0..3).fold(0L) { value, index ->
                 value or ((tail[end + 16 + index].toLong() and 255) shl (8 * index))
@@ -192,7 +236,13 @@ class ApkSetVerifierTest {
         }
         val archive = context.packageManager.getPackageArchiveInfo(source.absolutePath, 0)
         check(archive != null)
-        rejects(ApkSetVerifier.Request(context.packageName, ApkSetVerifier.archiveVersion(archive),
-            listOf(ApkSetVerifier.Input(target, target.length()))), ApkSetVerifier.Failure.SIGNATURE_REJECTED)
+        rejects(
+            ApkSetVerifier.Request(
+                context.packageName,
+                ApkSetVerifier.archiveVersion(archive),
+                listOf(ApkSetVerifier.Input(target, target.length()))
+            ),
+            ApkSetVerifier.Failure.SIGNATURE_REJECTED
+        )
     }
 }

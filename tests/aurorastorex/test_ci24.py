@@ -38,3 +38,17 @@ class CI24Tests(unittest.TestCase):
             self.assertNotIn('  push:', text)
         self.assertLessEqual(len(delivery.TARGETED), 8)
         self.assertTrue(all(x.startswith('test_foundation.') for x in delivery.TARGETED))
+
+    def test_gradle_retry_and_style_gate(self):
+        android = (ROOT / '.github/workflows/aurx-android.yml').read_text()
+        device = (ROOT / '.github/workflows/aurx-instrumentation.yml').read_text()
+        helper = (ROOT / 'tools/aurorastorex/gradle-ci.sh').read_text()
+        self.assertIn('ktlintCheck', android)
+        self.assertIn('steps.style.outcome', android)
+        self.assertIn('test "$STYLE" = success', android)
+        for workflow in (android, device):
+            self.assertIn('cache-read-only: false', workflow)
+            self.assertIn('gradle-ci.sh', workflow)
+        self.assertIn('PIPESTATUS[0]', helper)
+        self.assertIn('exit "$status"', helper)
+        self.assertIn('attempt in 1 2 3', helper)

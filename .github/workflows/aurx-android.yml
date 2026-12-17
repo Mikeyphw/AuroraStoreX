@@ -106,12 +106,17 @@ jobs:
           test -f "$ANDROID_SDK_ROOT/platforms/$PLATFORM/android.jar"
       - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
         with:
-          cache-disabled: true
-      - name: Compile, lint, format and run all JVM tests
+          cache-read-only: false
+      - name: Check Kotlin style across all source sets
+        id: style
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/source
+        run: bash "$GITHUB_WORKSPACE/tools/aurorastorex/gradle-ci.sh" --continue ktlintCheck
+      - name: Compile, Android lint and run all JVM tests
         working-directory: ${{ runner.temp }}/source
         run: |
           set -euo pipefail
-          ./gradlew --no-daemon --max-workers=2 ktlintCheck :app:lintVanillaDebug :app:assembleVanillaDebug :app:assembleVanillaDebugAndroidTest :app:testVanillaDebugUnitTest
+          bash "$GITHUB_WORKSPACE/tools/aurorastorex/gradle-ci.sh" --continue :app:lintVanillaDebug :app:assembleVanillaDebug :app:assembleVanillaDebugAndroidTest :app:testVanillaDebugUnitTest
       - name: Seal actual results and APK pair
         env:
           SELECTION: ${{ matrix.selection }}
@@ -145,6 +150,11 @@ jobs:
           path: ${{ runner.temp }}/evidence/
           if-no-files-found: error
           retention-days: 14
+      - name: Enforce Kotlin style gate
+        if: ${{ always() }}
+        env:
+          STYLE: ${{ steps.style.outcome }}
+        run: test "$STYLE" = success
   gate:
     name: AuroraStoreX android gate
     if: ${{ always() }}

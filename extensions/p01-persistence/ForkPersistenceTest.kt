@@ -29,13 +29,14 @@ class ForkPersistenceTest {
     private val name = "aurx-test-${UUID.randomUUID()}.db"
     private lateinit var database: AuroraDatabase
 
-    private fun open(): AuroraDatabase = Room.databaseBuilder(context, AuroraDatabase::class.java, name)
-        .openHelperFactory(ForkOpenHelperFactory)
-        .addTypeConverter(DownloadConverter(Json))
-        .addTypeConverter(AccountConverter())
-        .addMigrations(ForkSchema.LEGACY_17_TO_16)
-        .addCallback(ForkSchema.CALLBACK)
-        .build()
+    private fun open(): AuroraDatabase =
+        Room.databaseBuilder(context, AuroraDatabase::class.java, name)
+            .openHelperFactory(ForkOpenHelperFactory)
+            .addTypeConverter(DownloadConverter(Json))
+            .addTypeConverter(AccountConverter())
+            .addMigrations(ForkSchema.LEGACY_17_TO_16)
+            .addCallback(ForkSchema.CALLBACK)
+            .build()
 
     @Before
     fun setup() {
@@ -98,7 +99,9 @@ class ForkPersistenceTest {
         addDownload(100)
         val store = ForkPersistence(database)
         val first = checkNotNull(store.bind("com.example.test", 1, 100))
-        database.openHelper.writableDatabase.execSQL("UPDATE download SET downloadStatus = 'CANCELLED'")
+        database.openHelper.writableDatabase.execSQL(
+            "UPDATE download SET downloadStatus = 'CANCELLED'"
+        )
         assertNull(store.advance(first, AttemptPhase.TRANSFERRING))
         assertNull(store.readLive("com.example.test"))
         assertNotNull(store.advance(first, AttemptPhase.RETIRED))
@@ -108,7 +111,11 @@ class ForkPersistenceTest {
     private fun createLegacy(version: Int, identity: String) {
         addDownload(100)
         database.close()
-        SQLiteDatabase.openDatabase(context.getDatabasePath(name).path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+        SQLiteDatabase.openDatabase(
+            context.getDatabasePath(name).path,
+            null,
+            SQLiteDatabase.OPEN_READWRITE
+        ).use { db ->
             db.execSQL(
                 """
                 CREATE TABLE play_delivery_evidence (
@@ -125,14 +132,18 @@ class ForkPersistenceTest {
             )
             if (version == 16) {
                 db.execSQL(
-                    "CREATE TABLE exodus_tracker (id INTEGER NOT NULL PRIMARY KEY, name TEXT NOT NULL, " +
+                    "CREATE TABLE exodus_tracker (id INTEGER NOT NULL PRIMARY KEY, " +
+                        "name TEXT NOT NULL, " +
                         "url TEXT NOT NULL, signature TEXT NOT NULL, date TEXT NOT NULL, categories TEXT NOT NULL)"
                 )
                 db.execSQL("INSERT INTO exodus_tracker VALUES (1, 'tracker', '', '', '', '')")
             }
             db.execSQL("DROP TABLE aurx_attempt")
             db.execSQL("DROP TABLE aurx_persistence_meta")
-            db.execSQL("UPDATE room_master_table SET identity_hash = ? WHERE id = 42", arrayOf(identity))
+            db.execSQL(
+                "UPDATE room_master_table SET identity_hash = ? WHERE id = 42",
+                arrayOf(identity)
+            )
             db.version = version
         }
     }
@@ -166,7 +177,9 @@ class ForkPersistenceTest {
     fun exactLegacy16IdentityIsRevalidatedAndMigrated() {
         createLegacy(16, ForkOpenHelperFactory.LEGACY_V16_IDENTITY)
         assertMigrated()
-        database.openHelper.writableDatabase.query("SELECT identity_hash FROM room_master_table WHERE id = 42").use {
+        database.openHelper.writableDatabase.query(
+            "SELECT identity_hash FROM room_master_table WHERE id = 42"
+        ).use {
             assertTrue(it.moveToFirst())
             assertEquals(ForkOpenHelperFactory.UPSTREAM_V16_IDENTITY, it.getString(0))
         }
@@ -182,7 +195,11 @@ class ForkPersistenceTest {
         database = open()
         assertTrue(runCatching { database.openHelper.writableDatabase }.isFailure)
         database.close()
-        SQLiteDatabase.openDatabase(context.getDatabasePath(name).path, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+        SQLiteDatabase.openDatabase(
+            context.getDatabasePath(name).path,
+            null,
+            SQLiteDatabase.OPEN_READONLY
+        ).use { db ->
             db.rawQuery("SELECT state FROM play_delivery_evidence", null).use {
                 assertTrue(it.moveToFirst())
                 assertEquals("VERIFIED_SET", it.getString(0))
@@ -196,7 +213,9 @@ class ForkPersistenceTest {
         val store = ForkPersistence(database)
         val first = checkNotNull(store.bind("com.example.test", 1, 100))
         assertNull(store.retry(first, 90))
-        database.openHelper.writableDatabase.execSQL("UPDATE download SET downloadStatus = 'FAILED'")
+        database.openHelper.writableDatabase.execSQL(
+            "UPDATE download SET downloadStatus = 'FAILED'"
+        )
         val next = checkNotNull(store.retry(first, 90))
         assertEquals(101L, next.upstreamGeneration)
         assertTrue(next.generation > first.generation)
@@ -208,13 +227,21 @@ class ForkPersistenceTest {
     @Test
     fun invalidCoreSchemaCannotBeAdmittedByLegacyBridge() {
         createLegacy(16, ForkOpenHelperFactory.LEGACY_V16_IDENTITY)
-        SQLiteDatabase.openDatabase(context.getDatabasePath(name).path, null, SQLiteDatabase.OPEN_READWRITE).use {
+        SQLiteDatabase.openDatabase(
+            context.getDatabasePath(name).path,
+            null,
+            SQLiteDatabase.OPEN_READWRITE
+        ).use {
             it.execSQL("DROP TABLE notification")
         }
         database = open()
         assertTrue(runCatching { database.openHelper.writableDatabase }.isFailure)
         database.close()
-        SQLiteDatabase.openDatabase(context.getDatabasePath(name).path, null, SQLiteDatabase.OPEN_READONLY).use {
+        SQLiteDatabase.openDatabase(
+            context.getDatabasePath(name).path,
+            null,
+            SQLiteDatabase.OPEN_READONLY
+        ).use {
             it.rawQuery("SELECT state FROM play_delivery_evidence", null).use { cursor ->
                 assertTrue(cursor.moveToFirst())
                 assertEquals("VERIFIED_SET", cursor.getString(0))
@@ -240,7 +267,9 @@ class ForkPersistenceTest {
     @Test
     fun previouslyUnboundFailedRowCanBeRecoveredAfterReopen() = runBlocking {
         addDownload(100)
-        database.openHelper.writableDatabase.execSQL("UPDATE download SET downloadStatus = 'FAILED'")
+        database.openHelper.writableDatabase.execSQL(
+            "UPDATE download SET downloadStatus = 'FAILED'"
+        )
         database.close()
         database = open()
         val store = ForkPersistence(database)
@@ -259,11 +288,15 @@ class ForkPersistenceTest {
         val template = database.downloadDao().getDownload("com.example.test")
         val first = checkNotNull(store.bind("com.example.test", 1, 100))
         assertNull(store.enqueue(template.copy(versionCode = 2), first, 90))
-        database.openHelper.writableDatabase.execSQL("UPDATE download SET downloadStatus = 'AWAITING_INSTALL'")
+        database.openHelper.writableDatabase.execSQL(
+            "UPDATE download SET downloadStatus = 'AWAITING_INSTALL'"
+        )
         assertNull(store.claimRetryable("com.example.test", 1, 100))
         assertNull(store.retry(first, 90))
         assertNull(store.enqueue(template.copy(versionCode = 2), first, 90))
-        database.openHelper.writableDatabase.execSQL("UPDATE download SET downloadStatus = 'FAILED'")
+        database.openHelper.writableDatabase.execSQL(
+            "UPDATE download SET downloadStatus = 'FAILED'"
+        )
         val next = checkNotNull(store.enqueue(template.copy(versionCode = 2), first, 90))
         assertEquals(101L, next.upstreamGeneration)
         assertEquals(2L, next.versionCode)
@@ -279,12 +312,16 @@ class ForkPersistenceTest {
         addDownload(100)
         val store = ForkPersistence(database)
         val first = checkNotNull(store.bind("com.example.test", 1, 100))
-        database.openHelper.writableDatabase.execSQL("UPDATE download SET downloadStatus = 'FAILED'")
+        database.openHelper.writableDatabase.execSQL(
+            "UPDATE download SET downloadStatus = 'FAILED'"
+        )
         database.openHelper.writableDatabase.execSQL(
             "UPDATE aurx_persistence_meta SET last_generation = 9223372036854775807"
         )
         val template = database.downloadDao().getDownload("com.example.test")
-        assertTrue(runCatching { store.enqueue(template.copy(versionCode = 2), first, 90) }.isFailure)
+        assertTrue(
+            runCatching { store.enqueue(template.copy(versionCode = 2), first, 90) }.isFailure
+        )
         assertEquals(template, database.downloadDao().getDownload("com.example.test"))
         assertTrue(runCatching { store.retry(first, 90) }.isFailure)
         assertEquals(template, database.downloadDao().getDownload("com.example.test"))
@@ -294,13 +331,21 @@ class ForkPersistenceTest {
     @Test
     fun legacyExternalViewRefusesMigrationWithoutRenaming() {
         createLegacy(16, ForkOpenHelperFactory.LEGACY_V16_IDENTITY)
-        SQLiteDatabase.openDatabase(context.getDatabasePath(name).path, null, SQLiteDatabase.OPEN_READWRITE).use {
+        SQLiteDatabase.openDatabase(
+            context.getDatabasePath(name).path,
+            null,
+            SQLiteDatabase.OPEN_READWRITE
+        ).use {
             it.execSQL("CREATE VIEW legacy_view AS SELECT * FROM play_delivery_evidence")
         }
         database = open()
         assertTrue(runCatching { database.openHelper.writableDatabase }.isFailure)
         database.close()
-        SQLiteDatabase.openDatabase(context.getDatabasePath(name).path, null, SQLiteDatabase.OPEN_READONLY).use {
+        SQLiteDatabase.openDatabase(
+            context.getDatabasePath(name).path,
+            null,
+            SQLiteDatabase.OPEN_READONLY
+        ).use {
             it.rawQuery("SELECT state FROM legacy_view", null).use { cursor ->
                 assertTrue(cursor.moveToFirst())
                 assertEquals("VERIFIED_SET", cursor.getString(0))
@@ -312,7 +357,11 @@ class ForkPersistenceTest {
     fun incompleteNamespaceCannotResetGenerationAuthority() {
         addDownload(100)
         database.close()
-        SQLiteDatabase.openDatabase(context.getDatabasePath(name).path, null, SQLiteDatabase.OPEN_READWRITE).use {
+        SQLiteDatabase.openDatabase(
+            context.getDatabasePath(name).path,
+            null,
+            SQLiteDatabase.OPEN_READWRITE
+        ).use {
             it.execSQL("DROP TABLE aurx_persistence_meta")
         }
         database = open()
@@ -322,13 +371,21 @@ class ForkPersistenceTest {
     @Test
     fun unexpectedLegacyConstraintIsNotSilentlyAccepted() {
         createLegacy(17, "legacy17-fixture")
-        SQLiteDatabase.openDatabase(context.getDatabasePath(name).path, null, SQLiteDatabase.OPEN_READWRITE).use {
+        SQLiteDatabase.openDatabase(
+            context.getDatabasePath(name).path,
+            null,
+            SQLiteDatabase.OPEN_READWRITE
+        ).use {
             it.execSQL("CREATE INDEX unexpected_legacy_index ON play_delivery_evidence(state)")
         }
         database = open()
         assertTrue(runCatching { database.openHelper.writableDatabase }.isFailure)
         database.close()
-        SQLiteDatabase.openDatabase(context.getDatabasePath(name).path, null, SQLiteDatabase.OPEN_READONLY).use {
+        SQLiteDatabase.openDatabase(
+            context.getDatabasePath(name).path,
+            null,
+            SQLiteDatabase.OPEN_READONLY
+        ).use {
             assertEquals(17, it.version)
             it.rawQuery("SELECT state FROM play_delivery_evidence", null).use { cursor ->
                 assertTrue(cursor.moveToFirst())
@@ -336,5 +393,4 @@ class ForkPersistenceTest {
             }
         }
     }
-
 }

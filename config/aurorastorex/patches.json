@@ -89,12 +89,12 @@
         },
         {
           "file": "extensions/p01-persistence/ForkPersistenceTest.kt",
-          "bytes": 15494,
-          "sha256": "7a6c12346de5a05b6a82048e2235160cb8aec19590e885994d44e03cd91248be",
+          "bytes": 16190,
+          "sha256": "e40994d1a8d6f43fc7efa5291352fb8d44dccef207637062bf436beb6fa56a60",
           "destination": "app/src/androidTest/java/com/aurora/store/aurx/persistence/ForkPersistenceTest.kt",
           "after": {
             "mode": "100644",
-            "blob": "b81945bf1462f4a6b51ce27e046dcbff6d4bc879"
+            "blob": "4261908f0da349fa6913613187e9a36786d6f38f"
           }
         },
         {
@@ -179,11 +179,11 @@
         {
           "file": "extensions/p02-apk-verification/ApkSetVerifierTest.kt",
           "destination": "app/src/androidTest/java/com/aurora/store/aurx/verification/ApkSetVerifierTest.kt",
-          "bytes": 9476,
-          "sha256": "b15f4e88d74b47d1fc5ddf0a64b9ad511a0b1851a614f50731e2235a954f8d1e",
+          "bytes": 10151,
+          "sha256": "492a8054a36b4f14823a407dfeae69b8cfb6bad213c0051ccc0be7c92592fc3f",
           "after": {
             "mode": "100644",
-            "blob": "d88e17a1610eb5e348928619cd2ad785e09a9e39"
+            "blob": "d3e7c67140691694f7fdae44c64223d7a876c6da"
           }
         },
         {
@@ -438,12 +438,12 @@
         },
         {
           "file": "extensions/p03-download-reliability/DownloadLifecycleTest.kt",
-          "bytes": 11010,
-          "sha256": "2ee4a498e10d22dc39b490ba6b712475c31528bbb2b2c8ba6197977eceae14b1",
+          "bytes": 12816,
+          "sha256": "026232963b7d7df1b9cb7c7eddf1fff4b252c02efb4c952cf80b794f3b983d93",
           "destination": "app/src/androidTest/java/com/aurora/store/aurx/download/DownloadLifecycleTest.kt",
           "after": {
             "mode": "100644",
-            "blob": "69eefdc0ddf38007fd65aaa72ffe99dae815139a"
+            "blob": "458bad727bc8222317b6133f2404a4ad49cf06cd"
           }
         },
         {
@@ -699,12 +699,12 @@
         },
         {
           "file": "extensions/p04-installation-lifecycle/InstallLedgerAndroidTest.kt",
-          "bytes": 19753,
-          "sha256": "5438de7ff3b476a44c9ed041f60a1a1da0cab33971274ead6c623aaeb6359c5a",
+          "bytes": 24477,
+          "sha256": "a5dd2e34a429971d73068cbac2dcc95eed506e56cd8ca3f4e6551ca49e3d7a77",
           "destination": "app/src/androidTest/java/com/aurora/store/aurx/installation/InstallLedgerAndroidTest.kt",
           "after": {
             "mode": "100644",
-            "blob": "5e3bc3028f1fba3c92000f60746880ba175dcf95"
+            "blob": "47aebc260d64483b45902b884dbf44748688b08e"
           }
         },
         {
@@ -1001,10 +1001,10 @@
         {
           "file": "extensions/p05-historical-versions/DowngradeAuthorizationAndroidTest.kt",
           "destination": "app/src/androidTest/java/com/aurora/store/aurx/history/DowngradeAuthorizationAndroidTest.kt",
-          "bytes": 2050,
-          "sha256": "7fc1187655b8a956416a44d30ffbf18f8c32e12f38fedb367c236c1435f5676b",
+          "bytes": 2214,
+          "sha256": "539080217ff3101c335e559f2c7b751a60e6314ec20b37ad3679dbe71e29f966",
           "after": {
-            "blob": "a5cf712ed7c070ae8e2272893542005742675c5b",
+            "blob": "203b9d3b0952927fbab48d78d0b7bf1a90bff24a",
             "mode": "100644"
           }
         },
@@ -1061,10 +1061,10 @@
         {
           "file": "extensions/p05-historical-versions/SigningLineageAndroidTest.kt",
           "destination": "app/src/androidTest/java/com/aurora/store/aurx/history/SigningLineageAndroidTest.kt",
-          "bytes": 4326,
-          "sha256": "4e2a0216dbf5babb3f6d251f5fb64478ce33c8ec785df725a621d0b7f73493aa",
+          "bytes": 5648,
+          "sha256": "0d504898f93e2aaa6c4d0b16d4b57955586e3a2adfbabf9141b5772e8f36ec47",
           "after": {
-            "blob": "ee9ca4decbc9054bfd5e6eb3deca7b771f6d6675",
+            "blob": "f6af4743f7a6888672e2d8341be26786cb8c898b",
             "mode": "100644"
           }
         }

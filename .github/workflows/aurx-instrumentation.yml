@@ -106,7 +106,7 @@ jobs:
           test -f "$ANDROID_SDK_ROOT/platforms/$PLATFORM/android.jar"
       - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
         with:
-          cache-disabled: true
+          cache-read-only: false
       - name: Install and boot hosted emulator
         env:
           IMAGE: ${{ matrix.image }}
@@ -149,7 +149,7 @@ jobs:
           set -euo pipefail
           args=()
           [[ -z "$TEST_CLASS" ]] || args+=("-Pandroid.testInstrumentationRunnerArguments.class=$TEST_CLASS")
-          ./gradlew --no-daemon --max-workers=2 :app:connectedVanillaDebugAndroidTest "${args[@]}"
+          bash "$GITHUB_WORKSPACE/tools/aurorastorex/gradle-ci.sh" :app:connectedVanillaDebugAndroidTest "${args[@]}"
       - name: Verify nonempty executed device results
         env:
           SELECTION: ${{ matrix.selection }}

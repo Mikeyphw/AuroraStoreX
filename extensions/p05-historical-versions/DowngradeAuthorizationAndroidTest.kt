@@ -8,7 +8,9 @@ import com.aurora.store.aurx.download.DownloadLease
 import com.aurora.store.aurx.history.DowngradeAuthorizationPolicy as A
 import java.io.File
 import java.util.UUID
-import org.junit.Assert.*
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -17,8 +19,15 @@ class DowngradeAuthorizationAndroidTest {
     @Test fun consumedRecordCannotBeReplayedAfterStoreReopen() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val pkg = "com.example.aurxconsent${UUID.randomUUID().toString().replace("-", "")}"
-        val target = A.Target(pkg, 12, 100, "a".repeat(64), "a".repeat(64), A.Backend.ROOT,
-            A.Baseline(15, listOf("b".repeat(64)), listOf("c".repeat(64)), 10, 20, 0))
+        val target = A.Target(
+            pkg,
+            12,
+            100,
+            "a".repeat(64),
+            "a".repeat(64),
+            A.Backend.ROOT,
+            A.Baseline(15, listOf("b".repeat(64)), listOf("c".repeat(64)), 10, 20, 0)
+        )
         val nonce = "d".repeat(32)
         val now = System.currentTimeMillis()
         val challenge = A.challenge(target, now)

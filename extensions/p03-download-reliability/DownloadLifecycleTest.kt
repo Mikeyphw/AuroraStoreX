@@ -75,23 +75,50 @@ class DownloadLifecycleTest {
                 assertTrue(DownloadCoordinator(db).retry(row))
                 val replacement = checkNotNull(dao.findDownload(row.packageName))
                 assertTrue(replacement.downloadedAt > row.downloadedAt)
-                assertEquals(0, dao.cancelAttempt(row.packageName, row.versionCode, row.downloadedAt))
-                assertEquals(1, dao.cancelAttempt(replacement.packageName, replacement.versionCode, replacement.downloadedAt))
+                assertEquals(
+                    0,
+                    dao.cancelAttempt(row.packageName, row.versionCode, row.downloadedAt)
+                )
+                assertEquals(
+                    1,
+                    dao.cancelAttempt(
+                        replacement.packageName,
+                        replacement.versionCode,
+                        replacement.downloadedAt
+                    )
+                )
                 assertEquals(DownloadStatus.CANCELLED, dao.findDownload(row.packageName)?.status)
-                assertEquals(1, dao.transitionAttempt(replacement.packageName, replacement.versionCode,
-                    replacement.downloadedAt, DownloadStatus.CANCELLED, DownloadStatus.AWAITING_INSTALL))
+                assertEquals(
+                    1,
+                    dao.transitionAttempt(
+                        replacement.packageName,
+                        replacement.versionCode,
+                        replacement.downloadedAt,
+                        DownloadStatus.CANCELLED,
+                        DownloadStatus.AWAITING_INSTALL
+                    )
+                )
                 val pending = checkNotNull(dao.findDownload(row.packageName))
                 val sql = db.openHelper.writableDatabase
-                val last = sql.query("SELECT last_generation FROM aurx_persistence_meta WHERE singleton = 1").use {
-                    check(it.moveToFirst())
-                    it.getLong(0)
-                }
-                sql.execSQL("UPDATE aurx_persistence_meta SET last_generation = ? WHERE singleton = 1", arrayOf(Long.MAX_VALUE))
+                val last =
+                    sql.query(
+                        "SELECT last_generation FROM aurx_persistence_meta WHERE singleton = 1"
+                    ).use {
+                        check(it.moveToFirst())
+                        it.getLong(0)
+                    }
+                sql.execSQL(
+                    "UPDATE aurx_persistence_meta SET last_generation = ? WHERE singleton = 1",
+                    arrayOf(Long.MAX_VALUE)
+                )
                 assertTrue(runCatching { DownloadCoordinator(db).retryMissing(pending) }.isFailure)
                 val rolledBack = checkNotNull(dao.findDownload(row.packageName))
                 assertEquals(DownloadStatus.AWAITING_INSTALL, rolledBack.status)
                 assertEquals(pending.downloadedAt, rolledBack.downloadedAt)
-                sql.execSQL("UPDATE aurx_persistence_meta SET last_generation = ? WHERE singleton = 1", arrayOf(last))
+                sql.execSQL(
+                    "UPDATE aurx_persistence_meta SET last_generation = ? WHERE singleton = 1",
+                    arrayOf(last)
+                )
                 assertTrue(DownloadCoordinator(db).retryMissing(pending))
                 val recovered = checkNotNull(dao.findDownload(row.packageName))
                 assertEquals(DownloadStatus.QUEUED, recovered.status)
@@ -112,8 +139,22 @@ class DownloadLifecycleTest {
         }
         val tag = "aurx-test:${UUID.randomUUID()}:1:100"
         val data = Data.Builder().putLong("ATTEMPT_GENERATION", 100L).build()
-        val first = OneTimeWorkRequestBuilder<GenerationProbeWorker>().addTag(tag).setInputData(data).setInitialDelay(3, TimeUnit.SECONDS).build()
-        val duplicate = OneTimeWorkRequestBuilder<GenerationProbeWorker>().addTag(tag).setInputData(data).setInitialDelay(3, TimeUnit.SECONDS).build()
+        val first =
+            OneTimeWorkRequestBuilder<GenerationProbeWorker>()
+                .addTag(tag)
+                .setInputData(data)
+                .setInitialDelay(
+                    3,
+                    TimeUnit.SECONDS
+                ).build()
+        val duplicate =
+            OneTimeWorkRequestBuilder<GenerationProbeWorker>()
+                .addTag(tag)
+                .setInputData(data)
+                .setInitialDelay(
+                    3,
+                    TimeUnit.SECONDS
+                ).build()
         try {
             withContext(Dispatchers.IO) {
                 manager.enqueueUniqueWork(tag, ExistingWorkPolicy.KEEP, first).result.get()
@@ -121,7 +162,9 @@ class DownloadLifecycleTest {
             }
             // The first request has a scheduling delay, so it stays unfinished during KEEP.
             val state = withTimeout(30_000L) {
-                manager.getWorkInfoByIdFlow(first.id).filter { it?.state?.isFinished == true }.first()
+                manager.getWorkInfoByIdFlow(first.id)
+                    .filter { it?.state?.isFinished == true }
+                    .first()
             }
             assertEquals(WorkInfo.State.SUCCEEDED, state?.state)
             assertEquals(100L, checkNotNull(state).outputData.getLong("ATTEMPT_GENERATION", -1L))
@@ -135,13 +178,21 @@ class DownloadLifecycleTest {
     private fun tls(): Pair<SSLContext, X509TrustManager> {
         val password = "aurx-test-only".toCharArray()
         val keyStore = KeyStore.getInstance("PKCS12")
-        InstrumentationRegistry.getInstrumentation().context.assets.open("aurx/loopback-test.p12").use {
-            keyStore.load(it, password)
-        }
-        val keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply { init(keyStore, password) }
-        val trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(keyStore) }
+        InstrumentationRegistry.getInstrumentation().context.assets
+            .open("aurx/loopback-test.p12").use {
+                keyStore.load(it, password)
+            }
+        val keys =
+            KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
+                init(keyStore, password)
+            }
+        val trust =
+            TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                init(keyStore)
+            }
         val manager = trust.trustManagers.filterIsInstance<X509TrustManager>().single()
-        val ssl = SSLContext.getInstance("TLS").apply { init(keys.keyManagers, arrayOf(manager), null) }
+        val ssl =
+            SSLContext.getInstance("TLS").apply { init(keys.keyManagers, arrayOf(manager), null) }
         return ssl to manager
     }
 
@@ -149,8 +200,13 @@ class DownloadLifecycleTest {
     fun realTlsResumeAndWatchdogCancelsSlowDrip() = runBlocking(Dispatchers.IO) {
         val (ssl, trust) = tls()
         val client = OkHttpClient.Builder().sslSocketFactory(ssl.socketFactory, trust).build()
+
         suspend fun exercise(slow: Boolean) {
-            val server = ssl.serverSocketFactory.createServerSocket(0, 1, InetAddress.getByName("127.0.0.1")) as SSLServerSocket
+            val server = ssl.serverSocketFactory.createServerSocket(
+                0,
+                1,
+                InetAddress.getByName("127.0.0.1")
+            ) as SSLServerSocket
             val sawRange = AtomicBoolean(false)
             val worker = thread(isDaemon = true) {
                 runCatching {
@@ -159,10 +215,20 @@ class DownloadLifecycleTest {
                         while (true) {
                             val line = input.readLine() ?: break
                             if (line.isEmpty()) break
-                            if (line.equals("Range: bytes=3-", ignoreCase = true)) sawRange.set(true)
+                            if (line.equals("Range: bytes=3-", ignoreCase = true)) {
+                                sawRange.set(
+                                    true
+                                )
+                            }
                         }
                         val output = socket.getOutputStream()
-                        output.write("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-7/8\r\nContent-Length: 5\r\nConnection: close\r\n\r\n".toByteArray())
+                        output.write(
+                            (
+                                "HTTP/1.1 206 Partial Content\r\n" +
+                                    "Content-Range: bytes 3-7/8\r\n" +
+                                    "Content-Length: 5\r\nConnection: close\r\n\r\n"
+                                ).toByteArray()
+                        )
                         output.flush()
                         if (slow) {
                             output.write(4)
@@ -180,13 +246,28 @@ class DownloadLifecycleTest {
                     .header("Range", "bytes=3-").header("Accept-Encoding", "identity").build()
                 val output = ByteArrayOutputStream()
                 val result = runCatching {
-                    DownloadTransport.execute(client, request, { true },
+                    DownloadTransport.execute(
+                        client,
+                        request,
+                        { true },
                         windowNanos = if (slow) 1_000_000_000L else 10_000_000_000L,
-                        minimumBytes = 5L, pollMillis = 50L) { response, progress ->
-                        val plan = TransferPolicy.plan(3, response.code, response.header("Content-Range"),
-                            response.body.contentLength(), response.header("Content-Encoding"), 8, 8)
+                        minimumBytes = 5L,
+                        pollMillis = 50L
+                    ) { response, progress ->
+                        val plan =
+                            TransferPolicy.plan(
+                                3,
+                                response.code,
+                                response.header("Content-Range"),
+                                response.body.contentLength(),
+                                response.header("Content-Encoding"),
+                                8,
+                                8
+                            )
                         progress.expect(5L)
-                        TransferPolicy.copy(response.body.byteStream(), output, plan, {}) { progress.received(it) }
+                        TransferPolicy.copy(response.body.byteStream(), output, plan, {}) {
+                            progress.received(it)
+                        }
                     }
                 }
                 if (slow) {
